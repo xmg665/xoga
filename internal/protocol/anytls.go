@@ -800,26 +800,23 @@ func newAnyTLSStream(sess *anytlsSession, id uint32) *anytlsStream {
 	return st
 }
 
+// anytlsRxBufCap bounds unread per-stream data. AnyTLS has no per-stream flow control, so like
+// the reference implementation (sing-anytls) the session reader applies backpressure: it waits
+// here until the stream consumer catches up instead of dropping the stream. Dropping it made
+// any upload faster than the outbound (e.g. a 3 MB POST) fail mid-transfer.
+const anytlsRxBufCap = 256 * 1024
+
 func (s *anytlsStream) pushRx(data []byte) {
-	var overflow bool
 	s.rxMu.Lock()
+	for !s.peerEOF && !s.localClose && !s.sess.closed.Load() &&
+		s.rxBuf.Len() > 0 && s.rxBuf.Len()+len(data) > anytlsRxBufCap {
+		s.rxCond.Wait()
+	}
 	if !s.peerEOF && !s.localClose {
-		// Cap per-stream unread buffer at 256 KiB; abort stream cleanly on overflow instead of silently corrupting middle bytes!
-		if s.rxBuf.Len()+len(data) <= 256*1024 {
-			_, _ = s.rxBuf.Write(data)
-		} else {
-			s.peerEOF = true
-			s.localClose = true
-			s.rxBuf.Reset()
-			overflow = true
-		}
+		_, _ = s.rxBuf.Write(data)
 	}
 	s.rxCond.Broadcast()
 	s.rxMu.Unlock()
-	if overflow {
-		s.sess.removeStream(s)
-		s.sess.enqueueCtrl(anytlsCmdFIN, s.id, nil)
-	}
 }
 
 func (s *anytlsStream) markPeerEOF() {
@@ -849,6 +846,7 @@ func (s *anytlsStream) Read(p []byte) (int, error) {
 	if s.rxBuf.Len() == 0 && s.rxBuf.Cap() > 16384 {
 		s.rxBuf = bytes.Buffer{}
 	}
+	s.rxCond.Broadcast() // wake a session reader waiting for buffer space
 	return n, err
 }
 
