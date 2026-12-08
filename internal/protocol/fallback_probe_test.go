@@ -3,6 +3,7 @@ package protocol
 import (
 	"bufio"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"io"
 	"net"
@@ -123,5 +124,64 @@ func TestAuthFailureIsNotClosedImmediately(t *testing.T) {
 				t.Fatalf("connection closed right after bad handshake (err=%v); probers can fingerprint this", err)
 			}
 		})
+	}
+}
+
+func TestFallbackRulesRouteBySNIALPNAndPath(t *testing.T) {
+	backend := func(name string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, name)
+		}))
+		t.Cleanup(srv.Close)
+		return strings.TrimPrefix(srv.URL, "http://")
+	}
+	bySNI, byALPN, byPath, def := backend("sni"), backend("alpn"), backend("path"), backend("default")
+
+	cfg := config.Default()
+	cfg.CertMode = "self"
+	cfg.FallbackAddr = def
+	cfg.FallbackRules = config.ParseFallbackRules("sni:blog.example.com=" + bySNI + "; alpn:h2=" + byALPN + ";path:/api=" + byPath)
+	if len(cfg.FallbackRules) != 3 {
+		t.Fatalf("parsed rules: %+v", cfg.FallbackRules)
+	}
+	tr := stats.NewTracker(cfg)
+	users, _, _, _ := tr.ReconcileUsers([]stats.SyncUserSpec{{ID: 1, UUIDOrPass: "trojan-pass"}})
+	port := freeTCPPort(t)
+	spec := &panel.NodeSpec{Protocol: "trojan", ListenIP: "127.0.0.1", ServerPort: port, Network: "tcp", TLSMode: 1, ServerName: "localhost"}
+	srv, err := NewServer(cfg, spec, tr, BuildUserIndexForCipher("trojan", "", users), acl.NewEngine(true, "", "", "", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+
+	for _, tc := range []struct {
+		sni, path string
+		alpn      []string
+		want      string
+	}{
+		{"blog.example.com", "/", nil, "sni"},
+		{"other.example.com", "/", []string{"h2"}, "alpn"},
+		{"other.example.com", "/api/v1", []string{"http/1.1"}, "path"},
+		{"other.example.com", "/", []string{"http/1.1"}, "default"},
+	} {
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, &tls.Config{ServerName: tc.sni, NextProtos: tc.alpn, InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(c, "GET "+tc.path+" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		c.Close()
+		if string(body) != tc.want {
+			t.Fatalf("sni=%s path=%s alpn=%v -> %q, want %q", tc.sni, tc.path, tc.alpn, body, tc.want)
+		}
 	}
 }

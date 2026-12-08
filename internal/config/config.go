@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,7 +54,9 @@ type Config struct {
 	ForceProxyProtocol bool
 	// FallbackAddr (host:port, e.g. 127.0.0.1:80) receives Trojan/VLESS/AnyTLS connections that fail
 	// authentication, so active probers see a normal website instead of a dropped connection.
-	FallbackAddr      string
+	FallbackAddr string
+	// FallbackRules route failed-auth traffic by TLS SNI / ALPN / HTTP path before FallbackAddr.
+	FallbackRules     []FallbackRule
 	UDPProxyProtocol  bool
 	TrustForwardedIP  bool     // explicitly trust HTTP forwarded client-IP headers from any peer
 	TrustedProxyCIDRs []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
@@ -444,6 +447,8 @@ func (c *Config) ApplyKV(key, val string) {
 		if n, err := strconv.Atoi(val); err == nil && n >= 10 {
 			c.UDPIdleSec = n
 		}
+	case "fallback_rules":
+		c.FallbackRules = ParseFallbackRules(val)
 	case "fallback_addr", "fallback":
 		c.FallbackAddr = strings.TrimSpace(val)
 	case "pprof_addr":
@@ -566,7 +571,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr", "fallback_rules",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
@@ -766,6 +771,8 @@ cert_key_length=ec-256
 force_close_ssl=false
 # Trojan/VLESS/AnyTLS 认证失败时回落到的网站地址 (如 127.0.0.1:80)，留空则静默拖住连接
 fallback_addr=
+# 按条件回落 (按顺序匹配，都不匹配时用 fallback_addr)，例: sni:blog.example.com=127.0.0.1:8081;alpn:h2=127.0.0.1:8443;path:/api=127.0.0.1:9000
+fallback_rules=
 
 # proxy protocol 与 L7 中转/CDN 透传真实 IP 配置
 proxy_protocol=false
@@ -882,4 +889,53 @@ func (c *Config) InDyLimitWindow(t time.Time) bool {
 		}
 	}
 	return false
+}
+
+// FallbackRule sends failed-auth connections matching all of its non-empty conditions to Addr.
+type FallbackRule struct {
+	SNI  string // exact TLS server name (case-insensitive)
+	ALPN string // negotiated ALPN protocol, e.g. "h2" or "http/1.1"
+	Path string // HTTP request path prefix, e.g. "/api"
+	Addr string // host:port
+}
+
+// ParseFallbackRules parses `cond[,cond...]=host:port` entries separated by ';', where cond is
+// sni:<name>, alpn:<proto> or path:<prefix>. Invalid entries are ignored.
+func ParseFallbackRules(raw string) []FallbackRule {
+	var out []FallbackRule
+	for _, entry := range strings.Split(raw, ";") {
+		entry = strings.TrimSpace(entry)
+		conds, addr, ok := strings.Cut(entry, "=")
+		addr = strings.TrimSpace(addr)
+		if !ok || addr == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			continue
+		}
+		r := FallbackRule{Addr: addr}
+		valid := true
+		for _, c := range strings.Split(conds, ",") {
+			k, v, ok := strings.Cut(strings.TrimSpace(c), ":")
+			v = strings.TrimSpace(v)
+			if !ok || v == "" {
+				valid = false
+				break
+			}
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "sni":
+				r.SNI = strings.ToLower(v)
+			case "alpn":
+				r.ALPN = v
+			case "path":
+				r.Path = v
+			default:
+				valid = false
+			}
+		}
+		if valid && (r.SNI != "" || r.ALPN != "" || r.Path != "") {
+			out = append(out, r)
+		}
+	}
+	return out
 }
