@@ -24,7 +24,7 @@
 - **对接面板 (`type=`)**：`v2board`、`newv2board`、`xboard`、`sspanel`（兼容 UIM `custom_config` 与 Metron 分号节点串）
 - **节点协议 (`server_type=`)**：
   - `vless` / `reality`：VLESS v0 TCP / UDP，原生支持 **VLESS-REALITY**（X25519 + TLS 1.3 零证书抗探测伪装）与 **XTLS-Vision (`xtls-rprx-vision`)** 内层握手填充与零开销直通解包
-  - `hysteria2` / `hy2` / `hysteria`：**Hysteria 2**（QUIC + HTTP/3 `233` 鉴权与 `404` Web 伪装、双向 QUIC TCP 流、RFC 9221 QUIC Datagram 原生 UDP 分片转发、可选 `salamander` BLAKE2b 混淆、与官方服务端一致的 **Brutal** 拥塞控制（按客户端声明带宽与节点 `up_mbps` 取小值发送）；QUIC 使用 Hysteria 官方维护的 `apernet/quic-go` 分支）
+  - `hysteria2` / `hy2` / `hysteria`：**Hysteria 2**（QUIC + HTTP/3 `233` 鉴权与 `404` Web 伪装、双向 QUIC TCP 流、RFC 9221 QUIC Datagram 原生 UDP 分片转发、可选 `salamander` BLAKE2b 混淆、与官方服务端一致的 **Brutal** 拥塞控制（按客户端声明带宽与节点 `up_mbps` 取小值发送；客户端未声明带宽时默认 BBR，可用 `hy2_congestion=reno` 改回传统拥塞控制）；QUIC 使用 Hysteria 官方维护的 `apernet/quic-go` 分支）
   - `anytls`：**AnyTLS v1 & v2**（TLS 之上单连接多路复用会话、`SHA-256` 零分配鉴权、`cmdSYNACK` 状态协商、动态 `paddingScheme` 下发及 `sing-box` `sp.v2.udp-over-tcp.arpa` UDP 转发）
   - `trojan`：Trojan TCP / Trojan-UDP Associate（SHA-224 `[56]byte` O(1) 无锁检索）
   - `shadowsocks` / `ss`：经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）及 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`，支持单密钥与 V2Board/Xboard `server_key` 多用户 **EIH** 身份头）

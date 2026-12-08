@@ -102,6 +102,7 @@ type Config struct {
 	Hy2Obfs            string
 	Hy2ObfsPassword    string
 	Hy2UpMbps          int
+	Hy2Congestion      string // "bbr" (default) or "reno": used when the client declares no bandwidth
 	Hy2DownMbps        int
 	Hy2IgnoreClientBW  bool
 	AnyTLSPadding      string
@@ -382,6 +383,8 @@ func (c *Config) ApplyKV(key, val string) {
 		c.Hy2UpMbps, _ = strconv.Atoi(strings.TrimSpace(val))
 	case "hy2_down_mbps", "down_mbps":
 		c.Hy2DownMbps, _ = strconv.Atoi(strings.TrimSpace(val))
+	case "hy2_congestion", "congestion":
+		c.Hy2Congestion = strings.ToLower(strings.TrimSpace(val))
 	case "hy2_ignore_client_bandwidth", "ignore_client_bandwidth":
 		c.Hy2IgnoreClientBW = parseBool(val, false)
 	case "anytls_padding_scheme", "padding_scheme":
@@ -558,7 +561,7 @@ var knownEnvKeys = []string{
 	"reality", "enable_reality", "reality_dest", "dest", "reality_private_key", "private_key",
 	"reality_short_ids", "reality_short_id", "short_id", "short_ids", "reality_server_names", "server_names",
 	"hy2_obfs", "obfs", "hy2_obfs_password", "obfs_password", "hy2_up_mbps", "up_mbps", "hy2_down_mbps", "down_mbps",
-	"hy2_ignore_client_bandwidth", "ignore_client_bandwidth",
+	"hy2_ignore_client_bandwidth", "ignore_client_bandwidth", "hy2_congestion",
 	"anytls_padding_scheme", "padding_scheme",
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
