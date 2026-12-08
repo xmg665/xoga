@@ -51,8 +51,9 @@ type UserEntry struct {
 	SHA256UUID     [32]byte // raw SHA-256(UUID) for AnyTLS O(1) auth
 	SHA256Passwd   [32]byte // raw SHA-256(Passwd) for AnyTLS O(1) auth
 	VMessCmdKey    [16]byte
-	VMessAuthBlock cipher.Block
+	VMessAuthBlock cipher.Block // lazily built by VMessAuth (only VMess nodes need it)
 	VMessAuthReady bool
+	vmMu           sync.Mutex
 
 	// Cache-line padding before hot atomic traffic counters
 	_ [64]byte
@@ -128,6 +129,9 @@ func (u *UserEntry) untrackLiveIP(cid uint64) {
 		if u.activeIPs != nil {
 			u.activeIPs[ip] = time.Now().Unix()
 		}
+		if len(u.connIPs) == 0 {
+			u.connIPs, u.liveIPs = nil, nil // release buckets grown by a burst of sessions
+		}
 	}
 	u.ipMu.Unlock()
 }
@@ -143,6 +147,9 @@ func (u *UserEntry) pruneIPsLocked(now, cutoff int64) {
 		if ts < cutoff {
 			delete(u.activeIPs, k)
 		}
+	}
+	if u.activeIPs != nil && len(u.activeIPs) == 0 {
+		u.activeIPs = nil
 	}
 }
 
@@ -181,17 +188,37 @@ func NewUserEntry(id int, uuidOrPass string, speedLimitBps int64, deviceLimit in
 	return u
 }
 
+func (u *UserEntry) resetVMessAuth() {
+	u.vmMu.Lock()
+	u.VMessAuthReady = false
+	u.VMessAuthBlock = nil
+	u.vmMu.Unlock()
+}
+
+// VMessAuth returns the user's VMess cmd key and AuthID AES block, computing them on first use.
+// Building them lazily saves ~600 bytes per user on nodes that do not serve VMess.
+func (u *UserEntry) VMessAuth() (cmdKey [16]byte, blk cipher.Block, ok bool) {
+	u.vmMu.Lock()
+	defer u.vmMu.Unlock()
+	if !u.HasUUID {
+		return cmdKey, nil, false
+	}
+	if !u.VMessAuthReady || u.VMessAuthBlock == nil {
+		u.VMessCmdKey, u.VMessAuthBlock, u.VMessAuthReady = precomputeVMessAuth(u.UUIDBytes)
+	}
+	return u.VMessCmdKey, u.VMessAuthBlock, u.VMessAuthReady
+}
+
 func (u *UserEntry) RefreshKeys(uuidOrPass string) {
 	u.UUID = uuidOrPass
 	u.Passwd = uuidOrPass
 	if parsed, err := parseUUIDBytes(uuidOrPass); err == nil {
 		u.UUIDBytes = parsed
 		u.HasUUID = true
-		u.VMessCmdKey, u.VMessAuthBlock, u.VMessAuthReady = precomputeVMessAuth(parsed)
+		u.resetVMessAuth()
 	} else {
 		u.HasUUID = false
-		u.VMessAuthReady = false
-		u.VMessAuthBlock = nil
+		u.resetVMessAuth()
 	}
 	sum224 := sha256.Sum224([]byte(uuidOrPass))
 	hex.Encode(u.TrojanHash[:], sum224[:])
@@ -211,15 +238,14 @@ func (u *UserEntry) RefreshDualKeys(uuid, passwd string) {
 	if parsed, err := parseUUIDBytes(uuid); err == nil {
 		u.UUIDBytes = parsed
 		u.HasUUID = true
-		u.VMessCmdKey, u.VMessAuthBlock, u.VMessAuthReady = precomputeVMessAuth(parsed)
+		u.resetVMessAuth()
 	} else if parsed, err := parseUUIDBytes(passwd); err == nil {
 		u.UUIDBytes = parsed
 		u.HasUUID = true
-		u.VMessCmdKey, u.VMessAuthBlock, u.VMessAuthReady = precomputeVMessAuth(parsed)
+		u.resetVMessAuth()
 	} else {
 		u.HasUUID = false
-		u.VMessAuthReady = false
-		u.VMessAuthBlock = nil
+		u.resetVMessAuth()
 	}
 	// Primary TrojanHash uses Passwd (and BuildUserIndexForProtocol also indexes UUID when UUID != Passwd)
 	sum224 := sha256.Sum224([]byte(passwd))
@@ -458,6 +484,9 @@ func (u *UserEntry) ReleaseMuxSession(connID uint64) {
 		u.connsMu.Lock()
 		if u.activeConns != nil {
 			delete(u.activeConns, connID)
+			if len(u.activeConns) == 0 {
+				u.activeConns = nil // Go maps never shrink; drop it so idle users hold no buckets
+			}
 		}
 		u.connsMu.Unlock()
 	}
@@ -509,6 +538,9 @@ func (u *UserEntry) ReleaseUDPSession(connID uint64) {
 		u.connsMu.Lock()
 		if u.activeConns != nil {
 			delete(u.activeConns, connID)
+			if len(u.activeConns) == 0 {
+				u.activeConns = nil // Go maps never shrink; drop it so idle users hold no buckets
+			}
 		}
 		u.connsMu.Unlock()
 	}
@@ -546,6 +578,9 @@ func (u *UserEntry) ReleaseSession(connID uint64) {
 		u.connsMu.Lock()
 		if u.activeConns != nil {
 			delete(u.activeConns, connID)
+			if len(u.activeConns) == 0 {
+				u.activeConns = nil // Go maps never shrink; drop it so idle users hold no buckets
+			}
 		}
 		u.connsMu.Unlock()
 	}
@@ -578,12 +613,11 @@ func (u *UserEntry) checkAndTouchIP(ip netip.Addr, ttlSec int64, redisLim *redis
 	u.ipMu.Lock()
 	defer u.ipMu.Unlock()
 
+	cutoff := now - ttlSec
+	u.pruneIPsLocked(now, cutoff)
 	if u.activeIPs == nil {
 		u.activeIPs = make(map[netip.Addr]int64, 2)
 	}
-
-	cutoff := now - ttlSec
-	u.pruneIPsLocked(now, cutoff)
 
 	if _, ok := u.activeIPs[ip]; ok {
 		u.activeIPs[ip] = now

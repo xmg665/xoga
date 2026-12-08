@@ -189,14 +189,16 @@ func buildUserIndexInternal(proto, cipherName string, users []*stats.UserEntry, 
 			if needVLESS {
 				idx.ByUUID[u.UUIDBytes] = u
 			}
-			if needVMess && u.VMessAuthReady && u.VMessAuthBlock != nil {
-				idx.VMessByUUID[u.UUIDBytes] = len(idx.VMessUsers)
-				idx.VMessUsers = append(idx.VMessUsers, VMessUserEntry{
-					User:      u,
-					CmdKey:    u.VMessCmdKey,
-					AuthBlock: u.VMessAuthBlock,
-				})
-				idx.VMessBlocks = append(idx.VMessBlocks, u.VMessAuthBlock)
+			if needVMess {
+				if cmdKey, blk, ok := u.VMessAuth(); ok && blk != nil {
+					idx.VMessByUUID[u.UUIDBytes] = len(idx.VMessUsers)
+					idx.VMessUsers = append(idx.VMessUsers, VMessUserEntry{
+						User:      u,
+						CmdKey:    cmdKey,
+						AuthBlock: blk,
+					})
+					idx.VMessBlocks = append(idx.VMessBlocks, blk)
+				}
 			}
 		}
 		if needSS && ssKeyLen > 0 {
