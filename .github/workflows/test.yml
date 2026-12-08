@@ -1,0 +1,63 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Unit tests (race) + vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l ./cmd ./internal)"
+          if [ -n "$unformatted" ]; then echo "Not gofmt-ed:"; echo "$unformatted"; exit 1; fi
+      - run: go vet ./...
+      - run: go vet -tags interop ./internal/protocol/
+      - run: go test -race -count=1 -timeout 15m ./...
+      - name: Cross-compile
+        run: |
+          GOOS=linux GOARCH=arm64 go build ./...
+          GOOS=windows go build ./...
+          GOOS=darwin go build ./...
+
+  e2e:
+    name: Daemon end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -tags e2e -count=1 -timeout 15m ./cmd/xoga/
+
+  interop:
+    name: sing-box interop (all protocols)
+    runs-on: ubuntu-latest
+    env:
+      SINGBOX_VERSION: v1.14.8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build sing-box client
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install -tags with_quic,with_utls \
+            "github.com/sagernet/sing-box/cmd/sing-box@${SINGBOX_VERSION}"
+          echo "SINGBOX_BIN=$RUNNER_TEMP/bin/sing-box" >> "$GITHUB_ENV"
+      - run: go test -tags interop -race -count=1 -timeout 15m -run TestSingBoxInterop -v ./internal/protocol/

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,9 +54,12 @@ type Config struct {
 	ForceProxyProtocol bool
 	// FallbackAddr (host:port, e.g. 127.0.0.1:80) receives Trojan/VLESS/AnyTLS connections that fail
 	// authentication, so active probers see a normal website instead of a dropped connection.
-	FallbackAddr      string
+	FallbackAddr string
+	// FallbackRules route failed-auth traffic by TLS SNI / ALPN / HTTP path before FallbackAddr.
+	FallbackRules     []FallbackRule
 	UDPProxyProtocol  bool
 	TrustForwardedIP  bool     // explicitly trust HTTP forwarded client-IP headers from any peer
+	WSCheckHost       bool     // ws: require the Host header to match the panel host; mismatches go to fallback
 	TrustedProxyCIDRs []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
 	ForwardedIPHeader string   // header selection mode: "auto" (default), "x-forwarded-for", "x-real-ip", or "cf-connecting-ip"
 	ListenIP          string
@@ -102,6 +106,7 @@ type Config struct {
 	Hy2Obfs            string
 	Hy2ObfsPassword    string
 	Hy2UpMbps          int
+	Hy2Congestion      string // "bbr" (default) or "reno": used when the client declares no bandwidth
 	Hy2DownMbps        int
 	Hy2IgnoreClientBW  bool
 	AnyTLSPadding      string
@@ -252,6 +257,8 @@ func (c *Config) ApplyKV(key, val string) {
 		c.UDPProxyProtocol = parseBool(val, false)
 	case "trust_forwarded_ip":
 		c.TrustForwardedIP = parseBool(val, false)
+	case "ws_check_host":
+		c.WSCheckHost = parseBool(val, false)
 	case "trusted_proxy_cidrs":
 		c.TrustedProxyCIDRs = nil
 		for _, part := range strings.Split(val, ",") {
@@ -382,6 +389,8 @@ func (c *Config) ApplyKV(key, val string) {
 		c.Hy2UpMbps, _ = strconv.Atoi(strings.TrimSpace(val))
 	case "hy2_down_mbps", "down_mbps":
 		c.Hy2DownMbps, _ = strconv.Atoi(strings.TrimSpace(val))
+	case "hy2_congestion", "congestion":
+		c.Hy2Congestion = strings.ToLower(strings.TrimSpace(val))
 	case "hy2_ignore_client_bandwidth", "ignore_client_bandwidth":
 		c.Hy2IgnoreClientBW = parseBool(val, false)
 	case "anytls_padding_scheme", "padding_scheme":
@@ -441,6 +450,8 @@ func (c *Config) ApplyKV(key, val string) {
 		if n, err := strconv.Atoi(val); err == nil && n >= 10 {
 			c.UDPIdleSec = n
 		}
+	case "fallback_rules":
+		c.FallbackRules = ParseFallbackRules(val)
 	case "fallback_addr", "fallback":
 		c.FallbackAddr = strings.TrimSpace(val)
 	case "pprof_addr":
@@ -545,7 +556,7 @@ var knownEnvKeys = []string{
 	"type", "server_type", "node_id", "soga_key", "api",
 	"webapi_url", "webapi_key", "webapi_mukey",
 	"cert_file", "key_file", "cert_mode", "cert_domain", "cert_key_length", "dns_provider", "force_close_ssl",
-	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "trust_forwarded_ip", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
+	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "trust_forwarded_ip", "ws_check_host", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
 	"redis_ip_limit_enable", "redis_enable", "redis_ip_limit_addr", "redis_addr",
 	"redis_ip_limit_password", "redis_password", "redis_ip_limit_db", "redis_db",
 	"redis_ip_limit_tls", "redis_tls", "redis_ip_limit_expiry", "conn_limit_expiry",
@@ -558,12 +569,12 @@ var knownEnvKeys = []string{
 	"reality", "enable_reality", "reality_dest", "dest", "reality_private_key", "private_key",
 	"reality_short_ids", "reality_short_id", "short_id", "short_ids", "reality_server_names", "server_names",
 	"hy2_obfs", "obfs", "hy2_obfs_password", "obfs_password", "hy2_up_mbps", "up_mbps", "hy2_down_mbps", "down_mbps",
-	"hy2_ignore_client_bandwidth", "ignore_client_bandwidth",
+	"hy2_ignore_client_bandwidth", "ignore_client_bandwidth", "hy2_congestion",
 	"anytls_padding_scheme", "padding_scheme",
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr", "fallback_rules",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
@@ -763,11 +774,16 @@ cert_key_length=ec-256
 force_close_ssl=false
 # Trojan/VLESS/AnyTLS 认证失败时回落到的网站地址 (如 127.0.0.1:80)，留空则静默拖住连接
 fallback_addr=
+# 按条件回落 (按顺序匹配，都不匹配时用 fallback_addr)，例: sni:blog.example.com=127.0.0.1:8081;alpn:h2=127.0.0.1:8443;path:/api=127.0.0.1:9000
+fallback_rules=
 
 # proxy protocol 与 L7 中转/CDN 透传真实 IP 配置
 proxy_protocol=false
 udp_proxy_protocol=false
 trust_forwarded_ip=false
+# ws 传输: 校验 Host 头必须等于面板配置的 host（多个用逗号分隔），不匹配的请求交给回落/返回 404
+# 注意: 前置 nginx 反代时需 proxy_set_header Host $host，否则请保持 false
+ws_check_host=false
 # 指定信任的公网 L7 中转/CDN IP 或 CIDR（逗号分隔，支持 cloudflare 简写）
 trusted_proxy_cidrs=
 # 转发 IP 头选择策略: auto(默认: CF边缘优先CF-Connecting-IP，其他L7中转优先X-Forwarded-For防伪造) / x-forwarded-for / x-real-ip / cf-connecting-ip
@@ -879,4 +895,53 @@ func (c *Config) InDyLimitWindow(t time.Time) bool {
 		}
 	}
 	return false
+}
+
+// FallbackRule sends failed-auth connections matching all of its non-empty conditions to Addr.
+type FallbackRule struct {
+	SNI  string // exact TLS server name (case-insensitive)
+	ALPN string // negotiated ALPN protocol, e.g. "h2" or "http/1.1"
+	Path string // HTTP request path prefix, e.g. "/api"
+	Addr string // host:port
+}
+
+// ParseFallbackRules parses `cond[,cond...]=host:port` entries separated by ';', where cond is
+// sni:<name>, alpn:<proto> or path:<prefix>. Invalid entries are ignored.
+func ParseFallbackRules(raw string) []FallbackRule {
+	var out []FallbackRule
+	for _, entry := range strings.Split(raw, ";") {
+		entry = strings.TrimSpace(entry)
+		conds, addr, ok := strings.Cut(entry, "=")
+		addr = strings.TrimSpace(addr)
+		if !ok || addr == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			continue
+		}
+		r := FallbackRule{Addr: addr}
+		valid := true
+		for _, c := range strings.Split(conds, ",") {
+			k, v, ok := strings.Cut(strings.TrimSpace(c), ":")
+			v = strings.TrimSpace(v)
+			if !ok || v == "" {
+				valid = false
+				break
+			}
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "sni":
+				r.SNI = strings.ToLower(v)
+			case "alpn":
+				r.ALPN = v
+			case "path":
+				r.Path = v
+			default:
+				valid = false
+			}
+		}
+		if valid && (r.SNI != "" || r.ALPN != "" || r.Path != "") {
+			out = append(out, r)
+		}
+	}
+	return out
 }

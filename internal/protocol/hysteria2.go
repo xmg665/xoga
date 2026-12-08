@@ -25,6 +25,7 @@ import (
 	"github.com/xmg665/xoga/internal/acl"
 	"github.com/xmg665/xoga/internal/bufpool"
 	"github.com/xmg665/xoga/internal/hy2cc"
+	"github.com/xmg665/xoga/internal/hy2cc/bbr"
 	"github.com/xmg665/xoga/internal/logger"
 	"github.com/xmg665/xoga/internal/relay"
 	"github.com/xmg665/xoga/internal/sniff"
@@ -243,7 +244,23 @@ func hy2ServerTxBps(clientRx string, serverUpMbps int, ignoreClientBW bool) uint
 func (h *hy2ConnState) applyCongestionControl(clientRx string) {
 	if tx := hy2ServerTxBps(clientRx, h.srv.spec.Hy2UpMbps, h.srv.spec.Hy2IgnoreClientBW); tx > 0 {
 		hy2cc.UseBrutal(h.qconn, tx)
+		return
 	}
+	// Client declared no bandwidth (or it is ignored): use BBR like the official server,
+	// unless hy2_congestion=reno keeps quic-go's default loss-based controller.
+	if h.srv.cfg == nil || h.srv.cfg.Hy2Congestion != "reno" {
+		useHy2BBR(h.qconn)
+	}
+}
+
+// useHy2BBR installs Hysteria's BBR sender, seeding the datagram size with the smaller of
+// QUIC's own initial size and the address-based guess (as the official server does).
+func useHy2BBR(conn *quic.Conn) {
+	size := bbr.GetInitialPacketSize(conn.RemoteAddr())
+	if q := conn.InitialPacketSize(); q > 0 && q < size {
+		size = q
+	}
+	conn.SetCongestionControl(bbr.NewBbrSender(bbr.DefaultClock{}, size, bbr.ProfileStandard))
 }
 
 func (h *hy2ConnState) writeAuthOK(w http.ResponseWriter) {

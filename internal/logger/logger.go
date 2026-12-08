@@ -72,7 +72,7 @@ func New(out io.Writer, level Level) *Logger {
 }
 
 func SetLevel(level Level) { std.SetLevel(level) }
-func Default() *Logger    { return std }
+func Default() *Logger     { return std }
 
 func (l *Logger) SetLevel(level Level) {
 	l.level.Store(int32(level))

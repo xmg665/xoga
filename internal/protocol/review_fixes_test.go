@@ -149,14 +149,15 @@ func TestC2LegacyRingChurnHashCollisionClockJumpAndResetRace(t *testing.T) {
 	auth2 := hmacMD5Stamp(u2, st)
 	k1 := binary.LittleEndian.Uint64(auth1[:8])
 
-	// Inject u2's slot under u1's 64-bit key to exercise overflow chain lookup & deletion
+	// Inject u2's slot under u1's fingerprint to exercise collision handling in lookup.
 	ring.mu.Lock()
 	u2Idx := ring.uuidToIdx[u2]
-	tsOff := int32(now - ring.baseTS)
-	ring.insertEntryLocked(k1, legacySlotVal{uuidIdx: u2Idx, tsOff: tsOff})
-	if len(ring.overflow[k1]) == 0 {
+	tbl := &ring.tables[bucketSlot(now)]
+	before := tbl.n
+	tbl.insert(k1&legacyFPMask, u2Idx)
+	if tbl.n != before+1 {
 		ring.mu.Unlock()
-		t.Fatal("expected collision entry to land in overflow map")
+		t.Fatal("expected colliding fingerprint to be stored as a second entry")
 	}
 	ring.mu.Unlock()
 

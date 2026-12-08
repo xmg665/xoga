@@ -46,6 +46,24 @@ func TestHy2ServerTxBpsMatchesOfficialServer(t *testing.T) {
 // Download through Hysteria 2 with the client declaring 40 Mbps receive: Brutal must pace the
 // server's sending to ~5 MB/s (instead of loopback speed) and still deliver every byte.
 func TestHy2BrutalPacesDownloadToClientRate(t *testing.T) {
+	rate := hy2DownloadRate(t, "5000000") // 40 Mbps
+	// Brutal allows short bursts, so allow some slack above 5 MB/s, but loopback without
+	// pacing runs at hundreds of MB/s.
+	if rate > 9e6 {
+		t.Fatalf("download not paced by Brutal: %.1f MB/s", rate/1e6)
+	}
+}
+
+// Without a declared client bandwidth the server uses BBR: the download must complete and
+// must not be capped at a Brutal rate.
+func TestHy2BBRWhenClientBandwidthUnknown(t *testing.T) {
+	if rate := hy2DownloadRate(t, "0"); rate < 9e6 {
+		t.Fatalf("BBR download unexpectedly slow on loopback: %.1f MB/s", rate/1e6)
+	}
+}
+
+func hy2DownloadRate(t *testing.T, clientRx string) float64 {
+	t.Helper()
 	const total = 4 << 20
 	srcLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -94,7 +112,7 @@ func TestHy2BrutalPacesDownloadToClientRate(t *testing.T) {
 	cConn := (&http3.Transport{}).NewClientConn(qconn)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://hysteria/auth", nil)
 	req.Header.Set("Hysteria-Auth", secret)
-	req.Header.Set("Hysteria-CC-RX", "5000000") // 40 Mbps
+	req.Header.Set("Hysteria-CC-RX", clientRx)
 	resp, err := cConn.RoundTrip(req)
 	if err != nil || resp.StatusCode != 233 {
 		t.Fatalf("auth failed: %v %v", err, resp)
@@ -132,10 +150,6 @@ func TestHy2BrutalPacesDownloadToClientRate(t *testing.T) {
 		t.Fatalf("downloaded %d/%d: %v", got, total, err)
 	}
 	rate := float64(total) / elapsed.Seconds()
-	t.Logf("downloaded %d bytes in %v (%.1f MB/s)", total, elapsed, rate/1e6)
-	// Brutal allows short bursts, so allow some slack above 5 MB/s, but loopback without
-	// pacing runs at hundreds of MB/s.
-	if rate > 9e6 {
-		t.Fatalf("download not paced by Brutal: %.1f MB/s", rate/1e6)
-	}
+	t.Logf("CC-RX=%s: downloaded %d bytes in %v (%.1f MB/s)", clientRx, total, elapsed, rate/1e6)
+	return rate
 }

@@ -189,14 +189,16 @@ func buildUserIndexInternal(proto, cipherName string, users []*stats.UserEntry, 
 			if needVLESS {
 				idx.ByUUID[u.UUIDBytes] = u
 			}
-			if needVMess && u.VMessAuthReady && u.VMessAuthBlock != nil {
-				idx.VMessByUUID[u.UUIDBytes] = len(idx.VMessUsers)
-				idx.VMessUsers = append(idx.VMessUsers, VMessUserEntry{
-					User:      u,
-					CmdKey:    u.VMessCmdKey,
-					AuthBlock: u.VMessAuthBlock,
-				})
-				idx.VMessBlocks = append(idx.VMessBlocks, u.VMessAuthBlock)
+			if needVMess {
+				if cmdKey, blk, ok := u.VMessAuth(); ok && blk != nil {
+					idx.VMessByUUID[u.UUIDBytes] = len(idx.VMessUsers)
+					idx.VMessUsers = append(idx.VMessUsers, VMessUserEntry{
+						User:      u,
+						CmdKey:    cmdKey,
+						AuthBlock: blk,
+					})
+					idx.VMessBlocks = append(idx.VMessBlocks, blk)
+				}
 			}
 		}
 		if needSS && ssKeyLen > 0 {
@@ -601,9 +603,24 @@ func (s *Server) handleConn(conn net.Conn) {
 		// real client IP via PROXY header and do not strip client-spoofed CF-Connecting-IP/XFF.
 		// Trust forwarded headers only when trust_forwarded_ip=true, peer is loopback/private,
 		// or peer matches explicitly configured trusted_proxy_cidrs.
-		wsConn, err := transport.AcceptWebSocketWithTrustedProxies(conn, s.spec.WSPath, s.cfg.TrustForwardedIP, s.trustedProxyCIDRs, s.forwardedIPHeader)
+		opts := transport.WSAcceptOptions{
+			ExpectedPath:      s.spec.WSPath,
+			TrustAllForwarded: s.cfg.TrustForwardedIP,
+			TrustedCIDRs:      s.trustedProxyCIDRs,
+			HeaderMode:        s.forwardedIPHeader,
+			CaptureRejects:    s.cfg.FallbackAddr != "" || len(s.cfg.FallbackRules) > 0,
+		}
+		if s.cfg.WSCheckHost && strings.TrimSpace(s.spec.WSHost) != "" {
+			opts.ExpectedHosts = strings.Split(s.spec.WSHost, ",")
+		}
+		wsConn, err := transport.AcceptWebSocketWithOptions(conn, opts)
 		if err != nil {
 			logger.Debugf("ws upgrade failed from %s: %v", conn.RemoteAddr(), err)
+			var rej *transport.WSRejectError
+			if errors.As(err, &rej) {
+				_ = conn.SetDeadline(time.Time{})
+				s.rejectWithFallback(conn, rej.Consumed, conn)
+			}
 			return
 		}
 		conn = wsConn

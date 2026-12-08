@@ -70,8 +70,52 @@ func deriveSSSubkey(cs ssCipherSpec, masterKey, salt, dst []byte) {
 		blake3DeriveKey("shadowsocks 2022 session subkey", mat[:n], dst[:cs.keySize])
 		return
 	}
-	r := hkdf.New(sha1.New, masterKey, salt, []byte("ss-subkey"))
-	_, _ = io.ReadFull(r, dst[:cs.keySize])
+	ssHKDFSHA1(masterKey, salt, dst[:cs.keySize])
+}
+
+// hmacSHA1Small computes HMAC-SHA1(key, a||b||c) on the stack. key must be <= 64 bytes and the
+// message <= 128 bytes (always true for SIP004 subkey derivation). Unlike hmac.New it does not
+// allocate, which matters when a multi-user node tries every user's key on a new connection.
+func hmacSHA1Small(key []byte, a, b, c []byte) [sha1.Size]byte {
+	var inner [64 + 128]byte
+	for i := range 64 {
+		inner[i] = 0x36
+	}
+	for i, k := range key {
+		inner[i] ^= k
+	}
+	n := 64
+	n += copy(inner[n:], a)
+	n += copy(inner[n:], b)
+	n += copy(inner[n:], c)
+	ih := sha1.Sum(inner[:n])
+	var outer [64 + sha1.Size]byte
+	for i := range 64 {
+		outer[i] = 0x5c
+	}
+	for i, k := range key {
+		outer[i] ^= k
+	}
+	copy(outer[64:], ih[:])
+	return sha1.Sum(outer[:])
+}
+
+var ssSubkeyInfo = []byte("ss-subkey")
+
+// ssHKDFSHA1 is HKDF-SHA1(ikm=masterKey, salt, info="ss-subkey") for outputs up to 40 bytes.
+func ssHKDFSHA1(masterKey, salt, dst []byte) {
+	if len(masterKey) > 64 || len(salt) > 64 || len(dst) > 2*sha1.Size {
+		r := hkdf.New(sha1.New, masterKey, salt, ssSubkeyInfo)
+		_, _ = io.ReadFull(r, dst)
+		return
+	}
+	prk := hmacSHA1Small(salt, masterKey, nil, nil)
+	t1 := hmacSHA1Small(prk[:], ssSubkeyInfo, []byte{1}, nil)
+	n := copy(dst, t1[:])
+	if n < len(dst) {
+		t2 := hmacSHA1Small(prk[:], t1[:], ssSubkeyInfo, []byte{2})
+		copy(dst[n:], t2[:])
+	}
 }
 
 func (s *Server) handleShadowsocksTCP(conn net.Conn) {

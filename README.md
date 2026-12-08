@@ -24,7 +24,7 @@
 - **对接面板 (`type=`)**：`v2board`、`newv2board`、`xboard`、`sspanel`（兼容 UIM `custom_config` 与 Metron 分号节点串）
 - **节点协议 (`server_type=`)**：
   - `vless` / `reality`：VLESS v0 TCP / UDP，原生支持 **VLESS-REALITY**（X25519 + TLS 1.3 零证书抗探测伪装）与 **XTLS-Vision (`xtls-rprx-vision`)** 内层握手填充与零开销直通解包
-  - `hysteria2` / `hy2` / `hysteria`：**Hysteria 2**（QUIC + HTTP/3 `233` 鉴权与 `404` Web 伪装、双向 QUIC TCP 流、RFC 9221 QUIC Datagram 原生 UDP 分片转发、可选 `salamander` BLAKE2b 混淆、与官方服务端一致的 **Brutal** 拥塞控制（按客户端声明带宽与节点 `up_mbps` 取小值发送）；QUIC 使用 Hysteria 官方维护的 `apernet/quic-go` 分支）
+  - `hysteria2` / `hy2` / `hysteria`：**Hysteria 2**（QUIC + HTTP/3 `233` 鉴权与 `404` Web 伪装、双向 QUIC TCP 流、RFC 9221 QUIC Datagram 原生 UDP 分片转发、可选 `salamander` BLAKE2b 混淆、与官方服务端一致的 **Brutal** 拥塞控制（按客户端声明带宽与节点 `up_mbps` 取小值发送；客户端未声明带宽时默认 BBR，可用 `hy2_congestion=reno` 改回传统拥塞控制）；QUIC 使用 Hysteria 官方维护的 `apernet/quic-go` 分支）
   - `anytls`：**AnyTLS v1 & v2**（TLS 之上单连接多路复用会话、`SHA-256` 零分配鉴权、`cmdSYNACK` 状态协商、动态 `paddingScheme` 下发及 `sing-box` `sp.v2.udp-over-tcp.arpa` UDP 转发）
   - `trojan`：Trojan TCP / Trojan-UDP Associate（SHA-224 `[56]byte` O(1) 无锁检索）
   - `shadowsocks` / `ss`：经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）及 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`，支持单密钥与 V2Board/Xboard `server_key` 多用户 **EIH** 身份头）
@@ -146,6 +146,8 @@ cert_mode=                   # http (自动申请 Let's Encrypt) / self (内存�
 cert_domain=
 force_close_ssl=false        # 设为 true 强制关闭本地 TLS，便于前置 Nginx/Caddy 反代
 fallback_addr=               # Trojan/VLESS/AnyTLS 认证失败时回落到的网站 (如 127.0.0.1:80)；留空则静默拖住连接
+fallback_rules=              # 按条件回落，按顺序匹配: sni:blog.example.com=127.0.0.1:8081;alpn:h2=127.0.0.1:8443;path:/api=127.0.0.1:9000
+ws_check_host=false          # ws 传输校验 Host 必须等于面板 host；路径/Host 不匹配的请求交给回落网站（前置 nginx 需 proxy_set_header Host $host）
 
 # 中转与全局设备限制
 proxy_protocol=false         # 开启后自动解析 PROXY Protocol v1/v2 获取真实客户端 IP

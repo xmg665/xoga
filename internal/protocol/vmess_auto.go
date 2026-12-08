@@ -40,11 +40,15 @@ func hmacMD5Stamp(key [16]byte, stamp [8]byte) [16]byte {
 	return md5.Sum(outerBuf[:])
 }
 
-// legacySlotVal is pointer-free (noscan) so Go GC never scans the lookup map.
-type legacySlotVal struct {
-	uuidIdx uint32
-	tsOff   int32 // ts - baseTS
-}
+// The legacy AuthID index is a ring of 241 per-second open-addressing tables. Each slot is one
+// pointer-free uint64: the low 40 bits of the AuthID (fingerprint) and the 24-bit uuid slot + 1.
+// Compared to one big Go map this needs ~8 bytes per (user, second) at <=75% load instead of
+// ~40 bytes, never needs GC scanning, and sliding the window just recycles one table.
+const (
+	legacyFPBits  = 40
+	legacyFPMask  = 1<<legacyFPBits - 1
+	legacyMaxUUID = 1<<(64-legacyFPBits) - 2
+)
 
 type legacyUUIDSlot struct {
 	uuid   [16]byte
@@ -52,20 +56,11 @@ type legacyUUIDSlot struct {
 	active bool
 }
 
-type legacySecondBucket struct {
+type legacySecTable struct {
 	ts    int64
 	valid bool
-	keys  []uint64 // pointer-free noscan slice reused across slides
-}
-
-type legacyPrecomputedEntry struct {
-	k uint64
-	v legacySlotVal
-}
-
-type legacyPrecomputedSec struct {
-	ts      int64
-	entries []legacyPrecomputedEntry
+	n     int
+	slots []uint64 // 0 = empty
 }
 
 type legacyActiveUUID struct {
@@ -73,13 +68,106 @@ type legacyActiveUUID struct {
 	uuid [16]byte
 }
 
-// legacyRing stores a sliding 241-second window of pointer-free HMAC-MD5 AuthIDs
-// indexed by the first 64 bits of the 128-bit AuthID, with full 128-bit verification
-// and collision overflow handling on lookup.
+func legacyFP(tag [16]byte) uint64 { return binary.LittleEndian.Uint64(tag[:8]) & legacyFPMask }
+
+func legacyTableSize(n int) int {
+	size := 64
+	for size*3 < n*4 { // keep load <= 75%
+		size <<= 1
+	}
+	return size
+}
+
+func (t *legacySecTable) reset(capUsers int) {
+	size := legacyTableSize(capUsers)
+	if cap(t.slots) >= size && cap(t.slots) <= 4*size {
+		t.slots = t.slots[:cap(t.slots)]
+		clear(t.slots)
+	} else {
+		t.slots = make([]uint64, size)
+	}
+	t.n = 0
+}
+
+func (t *legacySecTable) insert(fp uint64, uIdx uint32) {
+	if len(t.slots) == 0 || (t.n+1)*4 > len(t.slots)*3 {
+		t.grow()
+	}
+	v := fp | uint64(uIdx+1)<<legacyFPBits
+	mask := uint64(len(t.slots) - 1)
+	for i := fp & mask; ; i = (i + 1) & mask {
+		if t.slots[i] == 0 {
+			t.slots[i] = v
+			t.n++
+			return
+		}
+		if t.slots[i] == v {
+			return
+		}
+	}
+}
+
+func (t *legacySecTable) grow() {
+	old := t.slots
+	t.slots = make([]uint64, legacyTableSize(max(t.n+1, len(old))))
+	t.n = 0
+	mask := uint64(len(t.slots) - 1)
+	for _, v := range old {
+		if v == 0 {
+			continue
+		}
+		for i := (v & legacyFPMask) & mask; ; i = (i + 1) & mask {
+			if t.slots[i] == 0 {
+				t.slots[i] = v
+				t.n++
+				break
+			}
+		}
+	}
+}
+
+// remove deletes the entry with backward-shift deletion (keeps probe chains intact).
+func (t *legacySecTable) remove(fp uint64, uIdx uint32) {
+	if len(t.slots) == 0 {
+		return
+	}
+	v := fp | uint64(uIdx+1)<<legacyFPBits
+	mask := uint64(len(t.slots) - 1)
+	i := fp & mask
+	for {
+		if t.slots[i] == 0 {
+			return
+		}
+		if t.slots[i] == v {
+			break
+		}
+		i = (i + 1) & mask
+	}
+	t.n--
+	for {
+		t.slots[i] = 0
+		j := i
+		for {
+			j = (j + 1) & mask
+			if t.slots[j] == 0 {
+				return
+			}
+			home := (t.slots[j] & legacyFPMask) & mask
+			// Move slots[j] into the hole at i unless its home lies cyclically in (i, j].
+			if (j > i && (home <= i || home > j)) || (j < i && home <= i && home > j) {
+				t.slots[i] = t.slots[j]
+				i = j
+				break
+			}
+		}
+	}
+}
+
+// legacyRing stores a sliding 241-second window of HMAC-MD5 AuthIDs (see legacySecTable),
+// with full 128-bit verification on lookup.
 type legacyRing struct {
 	mu sync.RWMutex
 
-	baseTS    int64
 	hasWindow bool
 	winStart  int64
 	winEnd    int64
@@ -88,14 +176,12 @@ type legacyRing struct {
 	uuids     []legacyUUIDSlot
 	freeUUIDs []uint32
 	uuidToIdx map[[16]byte]uint32
-	index     map[uint64]legacySlotVal
-	overflow  map[uint64][]legacySlotVal
-	buckets   [legacyWindowSize]legacySecondBucket
+	tables    [legacyWindowSize]legacySecTable
 
-	// Reusable scratch buffers for off-lock 1-second tick computation (only used by ticker).
-	tickMu      sync.Mutex
-	tickUUIDs   []legacyActiveUUID
-	tickEntries []legacyPrecomputedEntry
+	// Scratch for off-lock 1-second tick computation (only used by the ticker, under tickMu).
+	tickMu    sync.Mutex
+	tickUUIDs []legacyActiveUUID
+	spare     []legacySecTable
 }
 
 func bucketSlot(ts int64) int {
@@ -110,9 +196,6 @@ func (r *legacyRing) ensureInitLocked() {
 	if r.uuidToIdx == nil {
 		r.uuidToIdx = make(map[[16]byte]uint32)
 	}
-	if r.index == nil {
-		r.index = make(map[uint64]legacySlotVal)
-	}
 }
 
 func (r *legacyRing) reset() {
@@ -120,7 +203,6 @@ func (r *legacyRing) reset() {
 	defer r.tickMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.baseTS = 0
 	r.hasWindow = false
 	r.winStart = 0
 	r.winEnd = 0
@@ -128,164 +210,53 @@ func (r *legacyRing) reset() {
 	r.uuids = nil
 	r.freeUUIDs = nil
 	r.uuidToIdx = nil
-	r.index = nil
-	r.overflow = nil
-	for i := range r.buckets {
-		r.buckets[i] = legacySecondBucket{}
+	for i := range r.tables {
+		r.tables[i] = legacySecTable{}
 	}
+	r.spare = nil
 }
 
-func (r *legacyRing) insertEntryLocked(k uint64, v legacySlotVal) {
-	if cur, exists := r.index[k]; !exists {
-		r.index[k] = v
-		return
-	} else if cur == v {
-		return
+func (r *legacyRing) fillTable(t *legacySecTable, ts int64, uuids []legacyActiveUUID) {
+	var stamp [8]byte
+	binary.BigEndian.PutUint64(stamp[:], uint64(ts))
+	t.reset(len(uuids))
+	for _, u := range uuids {
+		t.insert(legacyFP(hmacMD5Stamp(u.uuid, stamp)), u.idx)
 	}
-	if r.overflow == nil {
-		r.overflow = make(map[uint64][]legacySlotVal)
-	}
-	for _, e := range r.overflow[k] {
-		if e == v {
-			return
-		}
-	}
-	r.overflow[k] = append(r.overflow[k], v)
+	t.ts = ts
+	t.valid = true
 }
 
-func (r *legacyRing) deleteEntryLocked(k uint64, v legacySlotVal) {
-	if cur, exists := r.index[k]; exists && cur == v {
-		if ov := r.overflow[k]; len(ov) > 0 {
-			last := ov[len(ov)-1]
-			ov = ov[:len(ov)-1]
-			if len(ov) == 0 {
-				delete(r.overflow, k)
-			} else {
-				r.overflow[k] = ov
-			}
-			r.index[k] = last
-		} else {
-			delete(r.index, k)
-		}
-		return
-	}
-	if ov := r.overflow[k]; len(ov) > 0 {
-		for i, e := range ov {
-			if e == v {
-				ov[i] = ov[len(ov)-1]
-				ov = ov[:len(ov)-1]
-				if len(ov) == 0 {
-					delete(r.overflow, k)
-				} else {
-					r.overflow[k] = ov
-				}
-				return
-			}
+func (r *legacyRing) activeUUIDsLocked(dst []legacyActiveUUID) []legacyActiveUUID {
+	dst = dst[:0]
+	for i := range r.uuids {
+		if r.uuids[i].active {
+			dst = append(dst, legacyActiveUUID{idx: uint32(i), uuid: r.uuids[i].uuid})
 		}
 	}
-}
-
-func (r *legacyRing) evictBucketLocked(slot int) {
-	b := &r.buckets[slot]
-	if !b.valid {
-		return
-	}
-	tsOff := int32(b.ts - r.baseTS)
-	for _, k := range b.keys {
-		if cur, ok := r.index[k]; ok && cur.tsOff == tsOff {
-			if ov := r.overflow[k]; len(ov) > 0 {
-				kept := ov[:0]
-				for _, e := range ov {
-					if e.tsOff != tsOff {
-						kept = append(kept, e)
-					}
-				}
-				if len(kept) > 0 {
-					r.index[k] = kept[len(kept)-1]
-					kept = kept[:len(kept)-1]
-					if len(kept) == 0 {
-						delete(r.overflow, k)
-					} else {
-						r.overflow[k] = kept
-					}
-				} else {
-					delete(r.overflow, k)
-					delete(r.index, k)
-				}
-			} else {
-				delete(r.index, k)
-			}
-		} else if ov := r.overflow[k]; len(ov) > 0 {
-			kept := ov[:0]
-			for _, e := range ov {
-				if e.tsOff != tsOff {
-					kept = append(kept, e)
-				}
-			}
-			if len(kept) == 0 {
-				delete(r.overflow, k)
-			} else {
-				r.overflow[k] = kept
-			}
-		}
-	}
-	b.keys = b.keys[:0]
-	b.valid = false
+	return dst
 }
 
 func (r *legacyRing) populateSecondLocked(ts int64) {
-	slot := bucketSlot(ts)
-	b := &r.buckets[slot]
-	if b.valid {
-		if b.ts == ts {
-			return
-		}
-		r.evictBucketLocked(slot)
+	t := &r.tables[bucketSlot(ts)]
+	if t.valid && t.ts == ts {
+		return
 	}
-	var stamp [8]byte
-	binary.BigEndian.PutUint64(stamp[:], uint64(ts))
-	tsOff := int32(ts - r.baseTS)
-	activeCount := len(r.uuidToIdx)
-	if cap(b.keys) < activeCount {
-		b.keys = make([]uint64, 0, activeCount)
-	} else {
-		b.keys = b.keys[:0]
-	}
-	for i := range r.uuids {
-		if !r.uuids[i].active {
-			continue
-		}
-		tag := hmacMD5Stamp(r.uuids[i].uuid, stamp)
-		k := binary.LittleEndian.Uint64(tag[:8])
-		r.insertEntryLocked(k, legacySlotVal{uuidIdx: uint32(i), tsOff: tsOff})
-		b.keys = append(b.keys, k)
-	}
-	b.ts = ts
-	b.valid = true
+	r.tickUUIDs = r.activeUUIDsLocked(r.tickUUIDs)
+	r.fillTable(t, ts, r.tickUUIDs)
 }
 
 func (r *legacyRing) rebuildAllLocked(now int64) {
 	r.ensureInitLocked()
-	clear(r.index)
-	clear(r.overflow)
-	for i := range r.buckets {
-		r.buckets[i].keys = r.buckets[i].keys[:0]
-		r.buckets[i].valid = false
+	for i := range r.tables {
+		r.tables[i].valid = false
 	}
-	r.baseTS = now
 	r.winStart = now - legacyAuthWindow
 	r.winEnd = now + legacyAuthWindow
 	r.hasWindow = true
-	if len(r.uuidToIdx) == 0 {
-		for ts := r.winStart; ts <= r.winEnd; ts++ {
-			slot := bucketSlot(ts)
-			r.buckets[slot].ts = ts
-			r.buckets[slot].valid = true
-		}
-		return
-	}
+	r.tickUUIDs = r.activeUUIDsLocked(r.tickUUIDs)
 	for ts := r.winStart; ts <= r.winEnd; ts++ {
-		r.populateSecondLocked(ts)
+		r.fillTable(&r.tables[bucketSlot(ts)], ts, r.tickUUIDs)
 	}
 }
 
@@ -307,6 +278,9 @@ func (r *legacyRing) addUUIDLocked(uuid [16]byte) {
 		r.freeUUIDs = r.freeUUIDs[:n-1]
 		r.uuids[uIdx] = legacyUUIDSlot{uuid: uuid, refs: 1, active: true}
 	} else {
+		if len(r.uuids) >= legacyMaxUUID {
+			return
+		}
 		uIdx = uint32(len(r.uuids))
 		r.uuids = append(r.uuids, legacyUUIDSlot{uuid: uuid, refs: 1, active: true})
 	}
@@ -316,13 +290,12 @@ func (r *legacyRing) addUUIDLocked(uuid [16]byte) {
 	if r.hasWindow {
 		var stamp [8]byte
 		for ts := r.winStart; ts <= r.winEnd; ts++ {
+			t := &r.tables[bucketSlot(ts)]
+			if !t.valid || t.ts != ts {
+				continue
+			}
 			binary.BigEndian.PutUint64(stamp[:], uint64(ts))
-			tag := hmacMD5Stamp(uuid, stamp)
-			k := binary.LittleEndian.Uint64(tag[:8])
-			tsOff := int32(ts - r.baseTS)
-			r.insertEntryLocked(k, legacySlotVal{uuidIdx: uIdx, tsOff: tsOff})
-			slot := bucketSlot(ts)
-			r.buckets[slot].keys = append(r.buckets[slot].keys, k)
+			t.insert(legacyFP(hmacMD5Stamp(uuid, stamp)), uIdx)
 		}
 	}
 }
@@ -345,10 +318,12 @@ func (r *legacyRing) removeUUIDLocked(uuid [16]byte) {
 	if r.hasWindow {
 		var stamp [8]byte
 		for ts := r.winStart; ts <= r.winEnd; ts++ {
+			t := &r.tables[bucketSlot(ts)]
+			if !t.valid || t.ts != ts {
+				continue
+			}
 			binary.BigEndian.PutUint64(stamp[:], uint64(ts))
-			tag := hmacMD5Stamp(uuid, stamp)
-			k := binary.LittleEndian.Uint64(tag[:8])
-			r.deleteEntryLocked(k, legacySlotVal{uuidIdx: uIdx, tsOff: int32(ts - r.baseTS)})
+			t.remove(legacyFP(hmacMD5Stamp(uuid, stamp)), uIdx)
 		}
 	}
 }
@@ -387,177 +362,124 @@ func (r *legacyRing) advanceIfOpen(now int64, stopCh <-chan struct{}) {
 		}
 	}
 
-	// Fast check + snapshot active UUIDs under RLock for small forward slides.
 	r.mu.RLock()
 	if r.hasWindow && r.winStart == newStart && r.winEnd == newEnd {
 		r.mu.RUnlock()
 		return
 	}
-	canOffLock := r.hasWindow &&
-		newEnd > r.winEnd && newEnd-r.winEnd <= 5 &&
-		newStart <= r.winEnd &&
-		now-r.baseTS < (1<<28) && r.baseTS-now < (1<<28) &&
-		len(r.uuidToIdx) > 0
-	var preSecs []legacyPrecomputedSec
+	canOffLock := r.hasWindow && newEnd > r.winEnd && newEnd-r.winEnd <= 5 &&
+		newStart <= r.winEnd && len(r.uuidToIdx) > 0
 	var snapGen uint64
-	var snapBase int64
+	var oldEnd int64
 	if canOffLock {
 		snapGen = r.uuidGen
-		snapBase = r.baseTS
-		oldEnd := r.winEnd
-		r.tickUUIDs = r.tickUUIDs[:0]
-		for i := range r.uuids {
-			if r.uuids[i].active {
-				r.tickUUIDs = append(r.tickUUIDs, legacyActiveUUID{idx: uint32(i), uuid: r.uuids[i].uuid})
-			}
-		}
-		r.mu.RUnlock()
+		oldEnd = r.winEnd
+		r.tickUUIDs = r.activeUUIDsLocked(r.tickUUIDs)
+	}
+	r.mu.RUnlock()
 
-		// Compute new seconds' HMAC-MD5 tags outside r.mu so lookups stay completely unblocked.
-		totalNew := int(newEnd-oldEnd) * len(r.tickUUIDs)
-		if cap(r.tickEntries) < totalNew {
-			r.tickEntries = make([]legacyPrecomputedEntry, 0, totalNew)
-		} else {
-			r.tickEntries = r.tickEntries[:0]
-		}
-		var stamp [8]byte
+	// Build the new seconds' tables outside r.mu so lookups stay unblocked.
+	var built []legacySecTable
+	if canOffLock {
 		for ts := oldEnd + 1; ts <= newEnd; ts++ {
-			binary.BigEndian.PutUint64(stamp[:], uint64(ts))
-			tsOff := int32(ts - snapBase)
-			start := len(r.tickEntries)
-			for _, u := range r.tickUUIDs {
-				tag := hmacMD5Stamp(u.uuid, stamp)
-				k := binary.LittleEndian.Uint64(tag[:8])
-				r.tickEntries = append(r.tickEntries, legacyPrecomputedEntry{
-					k: k,
-					v: legacySlotVal{uuidIdx: u.idx, tsOff: tsOff},
-				})
+			var t legacySecTable
+			if n := len(r.spare); n > 0 {
+				t = r.spare[n-1]
+				r.spare = r.spare[:n-1]
 			}
-			preSecs = append(preSecs, legacyPrecomputedSec{
-				ts:      ts,
-				entries: r.tickEntries[start:],
-			})
+			r.fillTable(&t, ts, r.tickUUIDs)
+			built = append(built, t)
 		}
-	} else {
-		r.mu.RUnlock()
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ensureInitLocked()
 
-	if !r.hasWindow || now-r.baseTS >= (1<<28) || r.baseTS-now >= (1<<28) || newStart > r.winEnd || newEnd < r.winStart {
+	if !r.hasWindow || newStart > r.winEnd || newEnd < r.winStart {
 		r.rebuildAllLocked(now)
 		return
 	}
-
-	// Evict any bucket outside [newStart, newEnd].
-	for i := range r.buckets {
-		if r.buckets[i].valid && (r.buckets[i].ts < newStart || r.buckets[i].ts > newEnd) {
-			r.evictBucketLocked(i)
+	if len(built) > 0 && r.uuidGen == snapGen {
+		for _, t := range built {
+			slot := bucketSlot(t.ts)
+			old := r.tables[slot]
+			r.tables[slot] = t
+			if old.slots != nil && len(r.spare) < 8 {
+				old.valid = false
+				r.spare = append(r.spare, old)
+			}
+		}
+	} else {
+		for _, t := range built {
+			if t.slots != nil && len(r.spare) < 8 {
+				t.valid = false
+				r.spare = append(r.spare, t)
+			}
 		}
 	}
-
-	// Apply precomputed seconds if the active UUID set and baseTS did not change mid-flight.
-	if len(preSecs) > 0 && r.uuidGen == snapGen && r.baseTS == snapBase {
-		for _, ps := range preSecs {
-			if ps.ts < newStart || ps.ts > newEnd {
-				continue
-			}
-			slot := bucketSlot(ps.ts)
-			b := &r.buckets[slot]
-			if b.valid && b.ts == ps.ts {
-				continue
-			}
-			if b.valid {
-				r.evictBucketLocked(slot)
-			}
-			if cap(b.keys) < len(ps.entries) {
-				b.keys = make([]uint64, 0, len(ps.entries))
-			} else {
-				b.keys = b.keys[:0]
-			}
-			for _, e := range ps.entries {
-				r.insertEntryLocked(e.k, e.v)
-				b.keys = append(b.keys, e.k)
-			}
-			b.ts = ps.ts
-			b.valid = true
-		}
-	}
-
-	// Populate any remaining missing seconds in [newStart, newEnd].
 	for ts := newStart; ts <= newEnd; ts++ {
-		slot := bucketSlot(ts)
-		if !r.buckets[slot].valid || r.buckets[slot].ts != ts {
-			r.populateSecondLocked(ts)
+		r.populateSecondLocked(ts)
+	}
+	for i := range r.tables {
+		if r.tables[i].valid && (r.tables[i].ts < newStart || r.tables[i].ts > newEnd) {
+			r.tables[i].valid = false
 		}
 	}
 	r.winStart = newStart
 	r.winEnd = newEnd
 }
 
-// lookup verifies authID in O(1), checks per-node membership in idx.VMessByUUID,
-// and confirms the full 128-bit HMAC-MD5 digest outside the lock.
+// lookup finds authID's candidates in the per-second tables, checks per-node membership in
+// idx.VMessByUUID, and confirms the full 128-bit HMAC-MD5 digest outside the lock.
 func (r *legacyRing) lookup(idx *UserIndex, authID [16]byte) (*VMessUserEntry, [8]byte, bool) {
 	var stamp [8]byte
 	if idx == nil || len(idx.VMessByUUID) == 0 {
 		return nil, stamp, false
 	}
-	k := binary.LittleEndian.Uint64(authID[:8])
+	fp := legacyFP(authID)
 
 	type cand struct {
 		uuid [16]byte
 		ts   int64
 	}
-	var primary cand
-	var hasPrimary bool
-	var extras []cand
+	var candBuf [4]cand
+	cands := candBuf[:0]
 
 	r.mu.RLock()
-	if r.index != nil {
-		if val, ok := r.index[k]; ok {
-			if int(val.uuidIdx) < len(r.uuids) && r.uuids[val.uuidIdx].active {
-				primary = cand{uuid: r.uuids[val.uuidIdx].uuid, ts: r.baseTS + int64(val.tsOff)}
-				hasPrimary = true
+	if r.hasWindow {
+		for ts := r.winStart; ts <= r.winEnd; ts++ {
+			t := &r.tables[bucketSlot(ts)]
+			if !t.valid || t.ts != ts || len(t.slots) == 0 {
+				continue
 			}
-			if ov := r.overflow[k]; len(ov) > 0 {
-				extras = make([]cand, 0, len(ov))
-				for _, e := range ov {
-					if int(e.uuidIdx) < len(r.uuids) && r.uuids[e.uuidIdx].active {
-						extras = append(extras, cand{uuid: r.uuids[e.uuidIdx].uuid, ts: r.baseTS + int64(e.tsOff)})
-					}
+			mask := uint64(len(t.slots) - 1)
+			for i := fp & mask; ; i = (i + 1) & mask {
+				v := t.slots[i]
+				if v == 0 {
+					break
+				}
+				if v&legacyFPMask != fp {
+					continue
+				}
+				uIdx := int(v>>legacyFPBits) - 1
+				if uIdx >= 0 && uIdx < len(r.uuids) && r.uuids[uIdx].active {
+					cands = append(cands, cand{uuid: r.uuids[uIdx].uuid, ts: ts})
 				}
 			}
 		}
 	}
 	r.mu.RUnlock()
 
-	if !hasPrimary && len(extras) == 0 {
-		return nil, stamp, false
-	}
-
-	check := func(c cand) (*VMessUserEntry, [8]byte, bool) {
+	for _, c := range cands {
 		uIdx, inNode := idx.VMessByUUID[c.uuid]
 		if !inNode || uIdx < 0 || uIdx >= len(idx.VMessUsers) {
-			return nil, stamp, false
+			continue
 		}
 		var st [8]byte
 		binary.BigEndian.PutUint64(st[:], uint64(c.ts))
 		if hmacMD5Stamp(c.uuid, st) == authID {
 			return &idx.VMessUsers[uIdx], st, true
-		}
-		return nil, stamp, false
-	}
-
-	if hasPrimary {
-		if entry, st, ok := check(primary); ok {
-			return entry, st, true
-		}
-	}
-	for _, c := range extras {
-		if entry, st, ok := check(c); ok {
-			return entry, st, true
 		}
 	}
 	return nil, stamp, false
