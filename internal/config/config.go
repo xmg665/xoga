@@ -51,6 +51,9 @@ type Config struct {
 	// Transit / Relay
 	ProxyProtocol      bool
 	ForceProxyProtocol bool
+	// FallbackAddr (host:port, e.g. 127.0.0.1:80) receives Trojan/VLESS/AnyTLS connections that fail
+	// authentication, so active probers see a normal website instead of a dropped connection.
+	FallbackAddr string
 	UDPProxyProtocol   bool
 	TrustForwardedIP   bool     // explicitly trust HTTP forwarded client-IP headers from any peer
 	TrustedProxyCIDRs  []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
@@ -438,6 +441,8 @@ func (c *Config) ApplyKV(key, val string) {
 		if n, err := strconv.Atoi(val); err == nil && n >= 10 {
 			c.UDPIdleSec = n
 		}
+	case "fallback_addr", "fallback":
+		c.FallbackAddr = strings.TrimSpace(val)
 	case "pprof_addr":
 		c.PprofAddr = strings.TrimSpace(val)
 	case "force_proxy_protocol":
@@ -558,7 +563,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
@@ -756,6 +761,8 @@ cert_mode=
 cert_domain=
 cert_key_length=ec-256
 force_close_ssl=false
+# Trojan/VLESS/AnyTLS 认证失败时回落到的网站地址 (如 127.0.0.1:80)，留空则静默拖住连接
+fallback_addr=
 
 # proxy protocol 与 L7 中转/CDN 透传真实 IP 配置
 proxy_protocol=false

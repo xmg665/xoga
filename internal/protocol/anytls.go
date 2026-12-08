@@ -49,23 +49,27 @@ const (
 func (s *Server) handleAnyTLS(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 4096)
 
-	var authHdr [34]byte
-	if _, err := io.ReadFull(br, authHdr[:]); err != nil {
+	// Validate SHA-256(password) without consuming it so failed auth can go to fallback_addr.
+	authHdr, ok, rerr := peekAuthHeader(br, 34)
+	if rerr != nil && br.Buffered() == 0 {
+		drainProbe(conn)
 		return
 	}
-
-	var passHash [32]byte
-	copy(passHash[:], authHdr[0:32])
-	pad0Len := int(binary.BigEndian.Uint16(authHdr[32:34]))
-
-	idx := s.userIdx.Load()
-	if idx == nil {
-		return
+	var user *stats.UserEntry
+	pad0Len := 0
+	if ok {
+		var passHash [32]byte
+		copy(passHash[:], authHdr[0:32])
+		pad0Len = int(binary.BigEndian.Uint16(authHdr[32:34]))
+		if idx := s.userIdx.Load(); idx != nil {
+			user = idx.BySHA256[passHash]
+		}
 	}
-	user := idx.BySHA256[passHash]
 	if user == nil || user.IsDisabled() {
+		s.rejectWithFallback(conn, bufferedBytes(br), br)
 		return
 	}
+	_, _ = br.Discard(34)
 
 	if pad0Len > 0 {
 		if _, err := io.CopyN(io.Discard, br, int64(pad0Len)); err != nil {

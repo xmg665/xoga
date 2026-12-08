@@ -25,25 +25,27 @@ import (
 func (s *Server) handleVLESS(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 2048)
 
-	var fixed [18]byte
-	if _, err := io.ReadFull(br, fixed[:]); err != nil {
+	// Validate version + UUID without consuming them so non-VLESS traffic can go to fallback_addr.
+	hdr, ok, rerr := peekAuthHeader(br, 18)
+	if rerr != nil && br.Buffered() == 0 {
+		drainProbe(conn)
 		return
 	}
-	if fixed[0] != 0x00 {
-		return
-	}
-
 	var uuid [16]byte
-	copy(uuid[:], fixed[1:17])
-
-	idx := s.userIdx.Load()
-	if idx == nil {
+	var user *stats.UserEntry
+	if ok && hdr[0] == 0x00 {
+		copy(uuid[:], hdr[1:17])
+		if idx := s.userIdx.Load(); idx != nil {
+			user = idx.ByUUID[uuid]
+		}
+	}
+	if user == nil || user.IsDisabled() {
+		s.rejectWithFallback(conn, bufferedBytes(br), br)
 		return
 	}
-	user, ok := idx.ByUUID[uuid]
-	if !ok || user.IsDisabled() {
-		return
-	}
+	var fixed [18]byte
+	copy(fixed[:], hdr)
+	_, _ = br.Discard(18)
 
 	var flow string
 	addonLen := int(fixed[17])
