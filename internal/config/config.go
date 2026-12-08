@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -67,11 +68,11 @@ type Config struct {
 
 	// Dynamic speed limiter (soga dy_limit_* compatible)
 	DyLimitEnable       bool
-	DyLimitDuration     int
-	DyLimitTriggerTime  int     // seconds sustaining trigger speed
-	DyLimitTriggerSpeed float64 // Mbps threshold
-	DyLimitSpeed        float64 // Mbps throttled speed
-	DyLimitTime         int     // seconds to throttle
+	DyLimitDuration     []DyLimitWindow // optional daily time windows when dynamic limiting may trigger (empty = all day)
+	DyLimitTriggerTime  int             // seconds sustaining trigger speed
+	DyLimitTriggerSpeed float64         // Mbps threshold
+	DyLimitSpeed        float64         // Mbps throttled speed
+	DyLimitTime         int             // seconds to throttle
 	DyLimitWhiteUserIDs map[int]struct{}
 
 	// Static limits & intervals
@@ -282,7 +283,7 @@ func (c *Config) ApplyKV(key, val string) {
 	case "dy_limit_enable":
 		c.DyLimitEnable = parseBool(val, false)
 	case "dy_limit_duration":
-		c.DyLimitDuration, _ = strconv.Atoi(val)
+		c.DyLimitDuration = parseDyLimitDuration(val)
 	case "dy_limit_trigger_time":
 		if n, err := strconv.Atoi(val); err == nil && n > 0 {
 			c.DyLimitTriggerTime = n
@@ -815,4 +816,60 @@ func parseBool(s string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+// DyLimitWindow is a daily local-time window in minutes since midnight; End may be < Start (crosses midnight).
+type DyLimitWindow struct {
+	Start, End int
+}
+
+// parseDyLimitDuration parses soga-style `dy_limit_duration`, e.g. "19:00-24:00,00:00-02:00".
+// Invalid parts are ignored.
+func parseDyLimitDuration(raw string) []DyLimitWindow {
+	var out []DyLimitWindow
+	for _, part := range strings.Split(raw, ",") {
+		a, b, ok := strings.Cut(strings.TrimSpace(part), "-")
+		if !ok {
+			continue
+		}
+		start, ok1 := parseClockMinutes(a)
+		end, ok2 := parseClockMinutes(b)
+		if !ok1 || !ok2 || start == end {
+			continue
+		}
+		out = append(out, DyLimitWindow{Start: start, End: end})
+	}
+	return out
+}
+
+func parseClockMinutes(s string) (int, bool) {
+	h, m, ok := strings.Cut(strings.TrimSpace(s), ":")
+	if !ok {
+		return 0, false
+	}
+	hh, err1 := strconv.Atoi(strings.TrimSpace(h))
+	mm, err2 := strconv.Atoi(strings.TrimSpace(m))
+	if err1 != nil || err2 != nil || hh < 0 || mm < 0 || mm > 59 || hh > 24 || (hh == 24 && mm != 0) {
+		return 0, false
+	}
+	return hh*60 + mm, true
+}
+
+// InDyLimitWindow reports whether dynamic speed limiting may trigger at t.
+// With no dy_limit_duration configured it is always active.
+func (c *Config) InDyLimitWindow(t time.Time) bool {
+	if len(c.DyLimitDuration) == 0 {
+		return true
+	}
+	cur := t.Hour()*60 + t.Minute()
+	for _, w := range c.DyLimitDuration {
+		if w.Start < w.End {
+			if cur >= w.Start && cur < w.End {
+				return true
+			}
+		} else if cur >= w.Start || cur < w.End {
+			return true
+		}
+	}
+	return false
 }
