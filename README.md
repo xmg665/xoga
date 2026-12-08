@@ -147,6 +147,7 @@ cert_domain=
 force_close_ssl=false        # 设为 true 强制关闭本地 TLS，便于前置 Nginx/Caddy 反代
 fallback_addr=               # Trojan/VLESS/AnyTLS 认证失败时回落到的网站 (如 127.0.0.1:80)；留空则静默拖住连接
 fallback_rules=              # 按条件回落，按顺序匹配: sni:blog.example.com=127.0.0.1:8081;alpn:h2=127.0.0.1:8443;path:/api=127.0.0.1:9000
+ws_check_host=false          # ws 传输校验 Host 必须等于面板 host；路径/Host 不匹配的请求交给回落网站（前置 nginx 需 proxy_set_header Host $host）
 
 # 中转与全局设备限制
 proxy_protocol=false         # 开启后自动解析 PROXY Protocol v1/v2 获取真实客户端 IP

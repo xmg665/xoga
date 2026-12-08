@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -431,19 +432,89 @@ func AcceptWebSocket(c net.Conn, expectedPath string, trustForwarded ...bool) (n
 // is loopback/private/link-local or matches trustedCIDRs. Optional headerMode overrides
 // the default anti-spoofing "auto" header selection strategy.
 func AcceptWebSocketWithTrustedProxies(c net.Conn, expectedPath string, trustAllForwarded bool, trustedCIDRs []netip.Prefix, headerMode ...ForwardedIPHeaderMode) (net.Conn, error) {
+	o := WSAcceptOptions{ExpectedPath: expectedPath, TrustAllForwarded: trustAllForwarded, TrustedCIDRs: trustedCIDRs}
+	if len(headerMode) > 0 {
+		o.HeaderMode = headerMode[0]
+	}
+	return AcceptWebSocketWithOptions(c, o)
+}
+
+// WSAcceptOptions configures AcceptWebSocketWithOptions.
+type WSAcceptOptions struct {
+	ExpectedPath      string
+	ExpectedHosts     []string // when non-empty, the Host header (port ignored) must match one of them
+	TrustAllForwarded bool
+	TrustedCIDRs      []netip.Prefix
+	HeaderMode        ForwardedIPHeaderMode
+	// CaptureRejects returns a *WSRejectError carrying the request bytes read so far instead
+	// of answering 404/400, so the caller can relay the request to a fallback website.
+	CaptureRejects bool
+}
+
+// WSRejectError reports a request that is not a valid WebSocket upgrade for this node
+// (wrong path / Host, not GET, no Sec-WebSocket-Key). Consumed holds every byte read from the
+// connection so far; the rest of the stream is still unread on the connection.
+type WSRejectError struct {
+	Reason   string
+	Consumed []byte
+}
+
+func (e *WSRejectError) Error() string { return "websocket request rejected: " + e.Reason }
+
+func hostMatches(hostHeader string, expected []string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	h = strings.Trim(h, "[]")
+	for _, e := range expected {
+		if asciiEqualFold(h, strings.TrimSpace(e)) {
+			return true
+		}
+	}
+	return false
+}
+
+// AcceptWebSocketWithOptions performs the RFC 6455 WebSocket upgrade (see
+// AcceptWebSocketWithTrustedProxies) with optional Host checking and reject capture.
+func AcceptWebSocketWithOptions(c net.Conn, o WSAcceptOptions) (net.Conn, error) {
+	expectedPath, trustAllForwarded, trustedCIDRs := o.ExpectedPath, o.TrustAllForwarded, o.TrustedCIDRs
+	var headerMode []ForwardedIPHeaderMode
+	if o.HeaderMode != "" {
+		headerMode = []ForwardedIPHeaderMode{o.HeaderMode}
+	}
 	br := wsReaderPool.Get().(*bufio.Reader)
 	br.Reset(c)
+	var raw bytes.Buffer // request bytes consumed so far (for fallback replay)
+	reject := func(reason string, httpResp string) (net.Conn, error) {
+		if o.CaptureRejects {
+			if n := br.Buffered(); n > 0 {
+				b, _ := br.Peek(n)
+				raw.Write(b)
+			}
+			br.Reset(nil)
+			wsReaderPool.Put(br)
+			return nil, &WSRejectError{Reason: reason, Consumed: raw.Bytes()}
+		}
+		if httpResp != "" {
+			_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, _ = c.Write([]byte(httpResp))
+		}
+		br.Reset(nil)
+		wsReaderPool.Put(br)
+		return nil, errors.New("websocket " + reason)
+	}
 	reqLine, err := readLimitedWSLine(br, 4096)
 	if err != nil {
 		br.Reset(nil)
 		wsReaderPool.Put(br)
 		return nil, err
 	}
+	raw.WriteString(reqLine)
+	raw.WriteString("\r\n")
 	parts := strings.Fields(reqLine)
 	if len(parts) < 3 || parts[0] != "GET" {
-		br.Reset(nil)
-		wsReaderPool.Put(br)
-		return nil, errors.New("invalid websocket HTTP request line")
+		return reject("invalid HTTP request line", "")
 	}
 
 	reqPath := parts[1]
@@ -456,15 +527,11 @@ func AcceptWebSocketWithTrustedProxies(c net.Conn, expectedPath string, trustAll
 			cleanExp = cleanExp[:qIdx]
 		}
 		if reqPath != cleanExp {
-			_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_, _ = c.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-			br.Reset(nil)
-			wsReaderPool.Put(br)
-			return nil, errors.New("websocket path mismatch")
+			return reject("path mismatch", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		}
 	}
 
-	var wsKey, wsProto, cfIP, xRealIP string
+	var wsKey, wsProto, cfIP, xRealIP, hostHdr string
 	var xffTokens []string
 	headerBytes := 0
 	for lineCount := 0; ; lineCount++ {
@@ -480,6 +547,8 @@ func AcceptWebSocketWithTrustedProxies(c net.Conn, expectedPath string, trustAll
 			return nil, err
 		}
 		headerBytes += len(line)
+		raw.WriteString(line)
+		raw.WriteString("\r\n")
 		if headerBytes > 32768 {
 			br.Reset(nil)
 			wsReaderPool.Put(br)
@@ -500,6 +569,8 @@ func AcceptWebSocketWithTrustedProxies(c net.Conn, expectedPath string, trustAll
 		}
 		v = strings.TrimSpace(v)
 		switch {
+		case asciiEqualFold(k, "host"):
+			hostHdr = v
 		case asciiEqualFold(k, "sec-websocket-key"):
 			wsKey = v
 		case asciiEqualFold(k, "sec-websocket-protocol"):
@@ -517,12 +588,11 @@ func AcceptWebSocketWithTrustedProxies(c net.Conn, expectedPath string, trustAll
 		}
 	}
 
+	if len(o.ExpectedHosts) > 0 && !hostMatches(hostHdr, o.ExpectedHosts) {
+		return reject("host mismatch", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	}
 	if wsKey == "" {
-		_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		_, _ = c.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
-		br.Reset(nil)
-		wsReaderPool.Put(br)
-		return nil, errors.New("missing Sec-WebSocket-Key")
+		return reject("missing Sec-WebSocket-Key", "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
 	}
 
 	// Decode V2Ray/Xray/Mihomo Early Data from Sec-WebSocket-Protocol if present.

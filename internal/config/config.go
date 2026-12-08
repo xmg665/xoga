@@ -59,6 +59,7 @@ type Config struct {
 	FallbackRules     []FallbackRule
 	UDPProxyProtocol  bool
 	TrustForwardedIP  bool     // explicitly trust HTTP forwarded client-IP headers from any peer
+	WSCheckHost       bool     // ws: require the Host header to match the panel host; mismatches go to fallback
 	TrustedProxyCIDRs []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
 	ForwardedIPHeader string   // header selection mode: "auto" (default), "x-forwarded-for", "x-real-ip", or "cf-connecting-ip"
 	ListenIP          string
@@ -256,6 +257,8 @@ func (c *Config) ApplyKV(key, val string) {
 		c.UDPProxyProtocol = parseBool(val, false)
 	case "trust_forwarded_ip":
 		c.TrustForwardedIP = parseBool(val, false)
+	case "ws_check_host":
+		c.WSCheckHost = parseBool(val, false)
 	case "trusted_proxy_cidrs":
 		c.TrustedProxyCIDRs = nil
 		for _, part := range strings.Split(val, ",") {
@@ -553,7 +556,7 @@ var knownEnvKeys = []string{
 	"type", "server_type", "node_id", "soga_key", "api",
 	"webapi_url", "webapi_key", "webapi_mukey",
 	"cert_file", "key_file", "cert_mode", "cert_domain", "cert_key_length", "dns_provider", "force_close_ssl",
-	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "trust_forwarded_ip", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
+	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "trust_forwarded_ip", "ws_check_host", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
 	"redis_ip_limit_enable", "redis_enable", "redis_ip_limit_addr", "redis_addr",
 	"redis_ip_limit_password", "redis_password", "redis_ip_limit_db", "redis_db",
 	"redis_ip_limit_tls", "redis_tls", "redis_ip_limit_expiry", "conn_limit_expiry",
@@ -778,6 +781,9 @@ fallback_rules=
 proxy_protocol=false
 udp_proxy_protocol=false
 trust_forwarded_ip=false
+# ws 传输: 校验 Host 头必须等于面板配置的 host（多个用逗号分隔），不匹配的请求交给回落/返回 404
+# 注意: 前置 nginx 反代时需 proxy_set_header Host $host，否则请保持 false
+ws_check_host=false
 # 指定信任的公网 L7 中转/CDN IP 或 CIDR（逗号分隔，支持 cloudflare 简写）
 trusted_proxy_cidrs=
 # 转发 IP 头选择策略: auto(默认: CF边缘优先CF-Connecting-IP，其他L7中转优先X-Forwarded-For防伪造) / x-forwarded-for / x-real-ip / cf-connecting-ip

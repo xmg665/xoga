@@ -185,3 +185,68 @@ func TestFallbackRulesRouteBySNIALPNAndPath(t *testing.T) {
 		}
 	}
 }
+
+// ws transport: wrong path or (with ws_check_host) wrong Host goes to the fallback website;
+// a correct upgrade still works.
+func TestWSRejectGoesToFallback(t *testing.T) {
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "fallback "+r.Host+" "+r.URL.Path)
+	}))
+	defer web.Close()
+
+	cfg := config.Default()
+	cfg.ForceCloseSSL = true
+	cfg.FallbackAddr = strings.TrimPrefix(web.URL, "http://")
+	cfg.WSCheckHost = true
+	tr := stats.NewTracker(cfg)
+	users, _, _, _ := tr.ReconcileUsers([]stats.SyncUserSpec{{ID: 1, UUIDOrPass: "trojan-pass"}})
+	port := freeTCPPort(t)
+	spec := &panel.NodeSpec{Protocol: "trojan", ListenIP: "127.0.0.1", ServerPort: port, Network: "ws", WSPath: "/ws", WSHost: "cdn.example.com, alt.example.com"}
+	srv, err := NewServer(cfg, spec, tr, BuildUserIndexForCipher("trojan", "", users), acl.NewEngine(true, "", "", "", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+
+	do := func(path, host string, upgrade bool) (*http.Response, string) {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		req := "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\n"
+		if upgrade {
+			req += "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+		} else {
+			req += "Connection: close\r\n"
+		}
+		_, _ = io.WriteString(c, req+"\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatalf("%s %s: %v", path, host, err)
+		}
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			return resp, ""
+		}
+		body, _ := io.ReadAll(resp.Body)
+		return resp, string(body)
+	}
+
+	if _, body := do("/other", "cdn.example.com", false); body != "fallback cdn.example.com /other" {
+		t.Fatalf("path mismatch: got %q", body)
+	}
+	if _, body := do("/ws", "evil.example.org", true); body != "fallback evil.example.org /ws" {
+		t.Fatalf("host mismatch: got %q", body)
+	}
+	for _, h := range []string{"cdn.example.com", "ALT.example.com:443"} {
+		if resp, _ := do("/ws", h, true); resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("host %s: want 101, got %d", h, resp.StatusCode)
+		}
+	}
+}
