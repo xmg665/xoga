@@ -53,13 +53,13 @@ type Config struct {
 	ForceProxyProtocol bool
 	// FallbackAddr (host:port, e.g. 127.0.0.1:80) receives Trojan/VLESS/AnyTLS connections that fail
 	// authentication, so active probers see a normal website instead of a dropped connection.
-	FallbackAddr string
-	UDPProxyProtocol   bool
-	TrustForwardedIP   bool     // explicitly trust HTTP forwarded client-IP headers from any peer
-	TrustedProxyCIDRs  []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
-	ForwardedIPHeader  string   // header selection mode: "auto" (default), "x-forwarded-for", "x-real-ip", or "cf-connecting-ip"
-	ListenIP           string
-	ListenPort         int // optional local port override (0 = follow panel server_port)
+	FallbackAddr      string
+	UDPProxyProtocol  bool
+	TrustForwardedIP  bool     // explicitly trust HTTP forwarded client-IP headers from any peer
+	TrustedProxyCIDRs []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
+	ForwardedIPHeader string   // header selection mode: "auto" (default), "x-forwarded-for", "x-real-ip", or "cf-connecting-ip"
+	ListenIP          string
+	ListenPort        int // optional local port override (0 = follow panel server_port)
 
 	// Redis global IP limit (RESP wire protocol, zero heavy SDK)
 	RedisIPLimitEnable   bool

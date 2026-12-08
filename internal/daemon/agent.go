@@ -655,6 +655,7 @@ func listenerNeedsRestart(oldSpec, newSpec *panel.NodeSpec) bool {
 		oldSpec.Hy2Obfs != newSpec.Hy2Obfs ||
 		oldSpec.Hy2ObfsPassword != newSpec.Hy2ObfsPassword ||
 		oldSpec.Hy2DownMbps != newSpec.Hy2DownMbps ||
+		oldSpec.Hy2UpMbps != newSpec.Hy2UpMbps ||
 		oldSpec.Hy2IgnoreClientBW != newSpec.Hy2IgnoreClientBW ||
 		oldSpec.AnyTLSPaddingScheme != newSpec.AnyTLSPaddingScheme
 }

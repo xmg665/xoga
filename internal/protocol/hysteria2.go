@@ -17,13 +17,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
+	"github.com/apernet/quic-go/quicvarint"
 	"golang.org/x/crypto/blake2b"
 
 	"github.com/xmg665/xoga/internal/acl"
 	"github.com/xmg665/xoga/internal/bufpool"
+	"github.com/xmg665/xoga/internal/hy2cc"
 	"github.com/xmg665/xoga/internal/logger"
 	"github.com/xmg665/xoga/internal/relay"
 	"github.com/xmg665/xoga/internal/sniff"
@@ -203,6 +204,7 @@ func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.user.Store(user)
 		h.sessConnID = cid
 		h.authed.Store(true)
+		h.applyCongestionControl(r.Header.Get("Hysteria-CC-RX"))
 		h.writeAuthOK(w)
 
 		h.udpOnce.Do(func() {
@@ -214,6 +216,34 @@ func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Standard HTTP/3 masquerade response for unauthenticated active probers
 	w.Header().Set("Server", "nginx")
 	http.NotFound(w, r)
+}
+
+// hy2ServerTxBps returns how fast the server may send to this client (bytes/s), as the official
+// Hysteria 2 server does: the client's declared receive rate (Hysteria-CC-RX), capped by the
+// node's upload bandwidth (up_mbps). 0 means "unknown": keep the default congestion control.
+func hy2ServerTxBps(clientRx string, serverUpMbps int, ignoreClientBW bool) uint64 {
+	if ignoreClientBW {
+		return 0
+	}
+	rx, err := strconv.ParseUint(strings.TrimSpace(clientRx), 10, 64)
+	if err != nil || rx == 0 {
+		return 0
+	}
+	if serverUpMbps > 0 {
+		if maxTx := uint64(serverUpMbps) * 125000; rx > maxTx {
+			rx = maxTx
+		}
+	}
+	return rx
+}
+
+// applyCongestionControl enables Brutal for downloads when the client declared its bandwidth.
+// Without it, server->client traffic would use plain loss-based congestion control and run far
+// slower than the official server on lossy links.
+func (h *hy2ConnState) applyCongestionControl(clientRx string) {
+	if tx := hy2ServerTxBps(clientRx, h.srv.spec.Hy2UpMbps, h.srv.spec.Hy2IgnoreClientBW); tx > 0 {
+		hy2cc.UseBrutal(h.qconn, tx)
+	}
 }
 
 func (h *hy2ConnState) writeAuthOK(w http.ResponseWriter) {
@@ -256,9 +286,10 @@ func (s *Server) handleHy2Conn(qconn *quic.Conn) {
 	// Hysteria 2 exchanges raw RFC 9221 QUIC Datagrams directly on `qconn`, whereas `http3.Server.EnableDatagrams`
 	// spawns an internal RFC 9297 HTTP/3 datagram reader that would consume raw QUIC datagrams.
 	h3Srv := &http3.Server{
-		Handler:           state,
-		EnableDatagrams:   false,
-		ReadHeaderTimeout: 10 * time.Second,
+		Handler:         state,
+		EnableDatagrams: false,
+		// The apernet quic-go fork's http3.Server has no ReadHeaderTimeout; unauthenticated
+		// connections are still bounded by the 30s auth timer below.
 	}
 	rawH3, err := h3Srv.NewRawServerConn(qconn)
 	if err != nil {
