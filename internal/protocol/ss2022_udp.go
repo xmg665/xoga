@@ -96,7 +96,22 @@ type ss22Session struct {
 	packetID   atomic.Uint64
 
 	lastSeen atomic.Int64
+
+	// Per-session FIFO so packets of one client session are forwarded in arrival order
+	// (games / QUIC suffer from reordering) while slow DNS for one session never blocks others.
+	// Guarded by the server loop's mu.
+	queue chan ss22Pkt
 }
+
+type ss22Pkt struct {
+	clientAddr net.Addr
+	clientIP   netip.Addr
+	host       string
+	port       uint16
+	payload    []byte
+}
+
+const ss22QueueLen = 256
 
 func newSS22Session(cs ssCipherSpec, user *stats.UserEntry, mk []byte, blk cipher.Block, clientSID uint64, clientAEAD cipher.AEAD) (*ss22Session, error) {
 	var sid [8]byte
@@ -175,7 +190,7 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 	sessions := make(map[uint64]*ss22Session) // client session ID -> state
 	nats := make(map[ss22NATKey]*ss22NAT)
 	userBlocks := make(map[string]cipher.Block)
-	asyncSem := make(chan struct{}, 32)
+	workers := make(chan struct{}, 1024) // bound on concurrently active session workers
 	lastSweep := time.Now()
 
 	defer func() {
@@ -493,13 +508,55 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 		payload := rest[len(rest)-pr.Len():]
 		clientIP := relay.ExtractClientIP(clientAddr)
 
-		select {
-		case asyncSem <- struct{}{}:
-			go func(ca net.Addr, cip netip.Addr, st *ss22Session, h string, p uint16, data []byte) {
-				defer func() { <-asyncSem }()
-				dispatch(ca, cip, st, h, p, data)
-			}(clientAddr, clientIP, sess, host, port, payload)
-		default:
+		job := ss22Pkt{clientAddr: clientAddr, clientIP: clientIP, host: host, port: port, payload: payload}
+		mu.Lock()
+		q := sess.queue
+		startWorker := false
+		if q == nil {
+			select {
+			case workers <- struct{}{}:
+				q = make(chan ss22Pkt, ss22QueueLen)
+				sess.queue = q
+				startWorker = true
+			default:
+			}
+		}
+		if q != nil {
+			select {
+			case q <- job:
+			default: // queue full: drop like a congested UDP link
+			}
+		}
+		mu.Unlock()
+		if startWorker {
+			go func(st *ss22Session, q chan ss22Pkt) {
+				defer func() { <-workers }()
+				timer := time.NewTimer(idle)
+				defer timer.Stop()
+				for {
+					select {
+					case p := <-q:
+						dispatch(p.clientAddr, p.clientIP, st, p.host, p.port, p.payload)
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(idle)
+					case <-timer.C:
+						mu.Lock()
+						if len(q) > 0 {
+							mu.Unlock()
+							timer.Reset(idle)
+							continue
+						}
+						st.queue = nil
+						mu.Unlock()
+						return
+					}
+				}
+			}(sess, q)
 		}
 	}
 }

@@ -50,6 +50,7 @@ type interopCase struct {
 	outbound map[string]any
 	https    bool // fetch over HTTPS (exercises Vision direct copy)
 	udp      bool
+	udpOrder bool // also check that a burst of datagrams keeps its order
 }
 
 func TestSingBoxInterop(t *testing.T) {
@@ -127,11 +128,11 @@ func TestSingBoxInterop(t *testing.T) {
 		{name: "ss-chacha20", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "chacha20-ietf-poly1305"}, cred: interopPass,
 			outbound: map[string]any{"type": "shadowsocks", "method": "chacha20-ietf-poly1305", "password": interopPass}, udp: true},
 		{name: "ss2022-single", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "2022-blake3-aes-128-gcm"}, cred: usrKey,
-			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": usrKey}, udp: true},
+			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": usrKey}, udp: true, udpOrder: true},
 		{name: "ss2022-eih", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "2022-blake3-aes-128-gcm", ServerKey: srvKey}, cred: usrKey,
-			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": srvKey + ":" + usrKey}, udp: true},
+			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": srvKey + ":" + usrKey}, udp: true, udpOrder: true},
 		{name: "ss2022-aes-256", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "2022-blake3-aes-256-gcm"}, cred: usrKey256,
-			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-256-gcm", "password": usrKey256}, udp: true},
+			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-256-gcm", "password": usrKey256}, udp: true, udpOrder: true},
 		{name: "hysteria2", spec: panel.NodeSpec{Protocol: "hysteria2", Network: "quic", TLSMode: 1, ServerName: "localhost", Hy2UpMbps: 200, Hy2DownMbps: 200}, cred: interopPass, selfCert: true,
 			outbound: map[string]any{"type": "hysteria2", "password": interopPass, "up_mbps": 100, "down_mbps": 100, "tls": insecureTLS}, udp: true},
 		{name: "hysteria2-salamander", spec: panel.NodeSpec{Protocol: "hysteria2", Network: "quic", TLSMode: 1, ServerName: "localhost", Hy2Obfs: "salamander", Hy2ObfsPassword: "obfs-pw"}, cred: interopPass, selfCert: true,
@@ -272,6 +273,12 @@ func runInteropCase(t *testing.T, bin string, tc interopCase, httpURL, httpsURL 
 		}
 		t.Logf("UDP ok")
 	}
+	if tc.udpOrder {
+		if err := socks5UDPOrder(socksAddr, udpEchoPort, 200); err != nil {
+			t.Fatalf("UDP ordering via sing-box: %v", err)
+		}
+		t.Logf("UDP burst of 200 kept order")
+	}
 }
 
 func waitTCP(t *testing.T, addr string) {
@@ -341,4 +348,66 @@ func socks5UDPEcho(socksAddr string, echoPort uint16) error {
 		return nil
 	}
 	return fmt.Errorf("no UDP echo after retries")
+}
+
+// socks5UDPOrder sends n numbered datagrams back-to-back and checks the echoes come back
+// complete and in order.
+func socks5UDPOrder(socksAddr string, echoPort uint16, n int) error {
+	ctl, err := net.DialTimeout("tcp", socksAddr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer ctl.Close()
+	_ = ctl.SetDeadline(time.Now().Add(20 * time.Second))
+	_, _ = ctl.Write([]byte{5, 1, 0})
+	var rb [2]byte
+	if _, err := io.ReadFull(ctl, rb[:]); err != nil {
+		return err
+	}
+	_, _ = ctl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	var rep [10]byte
+	if _, err := io.ReadFull(ctl, rep[:]); err != nil || rep[1] != 0 {
+		return fmt.Errorf("udp associate %v %v", rep, err)
+	}
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(binary.BigEndian.Uint16(rep[8:10]))}
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return err
+	}
+	defer uc.Close()
+	hdr := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(echoPort >> 8), byte(echoPort)}
+	// Warm up the session so the burst is not split across session setup.
+	_, _ = uc.WriteToUDP(append(append([]byte{}, hdr...), "warm"...), relayAddr)
+	_ = uc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 2048)
+	if _, _, err := uc.ReadFromUDP(buf); err != nil {
+		return fmt.Errorf("warm-up echo: %v", err)
+	}
+	for i := 0; i < n; i++ {
+		pkt := append(append([]byte{}, hdr...), []byte(fmt.Sprintf("seq-%05d", i))...)
+		if _, err := uc.WriteToUDP(pkt, relayAddr); err != nil {
+			return err
+		}
+	}
+	got := make([]int, 0, n)
+	for len(got) < n {
+		_ = uc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		m, _, err := uc.ReadFromUDP(buf)
+		if err != nil {
+			break
+		}
+		var seq int
+		if _, err := fmt.Sscanf(string(buf[10:m]), "seq-%05d", &seq); err == nil {
+			got = append(got, seq)
+		}
+	}
+	if len(got) < n*9/10 {
+		return fmt.Errorf("only %d/%d datagrams echoed", len(got), n)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] < got[i-1] {
+			return fmt.Errorf("reordered: %d arrived after %d", got[i], got[i-1])
+		}
+	}
+	return nil
 }
