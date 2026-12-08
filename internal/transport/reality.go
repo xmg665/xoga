@@ -102,6 +102,10 @@ func BuildRealityListener(inner net.Listener, opts RealityOptions) (net.Listener
 		PrivateKey:  privKey,
 		ShortIds:    shortIDs,
 		MaxTimeDiff: 2 * time.Minute,
+		// Like Xray: REALITY must not issue TLS session tickets. With tickets enabled the
+		// forged handshake sends a NewSessionTicket that uTLS clients using Chrome/Safari/
+		// randomized fingerprints reject ("tls: unexpected message"), breaking every connection.
+		SessionTicketsDisabled: true,
 	}
 
 	return reality.NewListener(inner, rcfg), nil
