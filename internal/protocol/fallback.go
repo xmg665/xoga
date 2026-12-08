@@ -13,9 +13,13 @@ import (
 	"github.com/xmg665/xoga/internal/logger"
 )
 
+// probeDrainMin / probeDrainJitter are variables only so tests (fuzzing) can shorten them.
+var (
+	probeDrainMin    = 20 * time.Second
+	probeDrainJitter = 40 * time.Second
+)
+
 const (
-	probeDrainMin      = 20 * time.Second
-	probeDrainJitter   = 40 * time.Second
 	probeDrainMaxBytes = 1 << 20
 	fallbackDialWait   = 5 * time.Second
 	fallbackMaxLife    = 5 * time.Minute
