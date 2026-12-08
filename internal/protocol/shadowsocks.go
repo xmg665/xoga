@@ -572,7 +572,7 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 	defer s.wg.Done()
 	cs := s.ssSpec
 	if cs.is2022 {
-		// Classic UDP relay handles AEAD ciphers; SS2022 UDP skipped cleanly if unused
+		s.serveSS2022UDP(pc)
 		return
 	}
 
