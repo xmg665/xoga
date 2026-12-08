@@ -49,23 +49,27 @@ const (
 func (s *Server) handleAnyTLS(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 4096)
 
-	var authHdr [34]byte
-	if _, err := io.ReadFull(br, authHdr[:]); err != nil {
+	// Validate SHA-256(password) without consuming it so failed auth can go to fallback_addr.
+	authHdr, ok, rerr := peekAuthHeader(br, 34)
+	if rerr != nil && br.Buffered() == 0 {
+		drainProbe(conn)
 		return
 	}
-
-	var passHash [32]byte
-	copy(passHash[:], authHdr[0:32])
-	pad0Len := int(binary.BigEndian.Uint16(authHdr[32:34]))
-
-	idx := s.userIdx.Load()
-	if idx == nil {
-		return
+	var user *stats.UserEntry
+	pad0Len := 0
+	if ok {
+		var passHash [32]byte
+		copy(passHash[:], authHdr[0:32])
+		pad0Len = int(binary.BigEndian.Uint16(authHdr[32:34]))
+		if idx := s.userIdx.Load(); idx != nil {
+			user = idx.BySHA256[passHash]
+		}
 	}
-	user := idx.BySHA256[passHash]
 	if user == nil || user.IsDisabled() {
+		s.rejectWithFallback(conn, bufferedBytes(br), br)
 		return
 	}
+	_, _ = br.Discard(34)
 
 	if pad0Len > 0 {
 		if _, err := io.CopyN(io.Discard, br, int64(pad0Len)); err != nil {
@@ -796,26 +800,23 @@ func newAnyTLSStream(sess *anytlsSession, id uint32) *anytlsStream {
 	return st
 }
 
+// anytlsRxBufCap bounds unread per-stream data. AnyTLS has no per-stream flow control, so like
+// the reference implementation (sing-anytls) the session reader applies backpressure: it waits
+// here until the stream consumer catches up instead of dropping the stream. Dropping it made
+// any upload faster than the outbound (e.g. a 3 MB POST) fail mid-transfer.
+const anytlsRxBufCap = 256 * 1024
+
 func (s *anytlsStream) pushRx(data []byte) {
-	var overflow bool
 	s.rxMu.Lock()
+	for !s.peerEOF && !s.localClose && !s.sess.closed.Load() &&
+		s.rxBuf.Len() > 0 && s.rxBuf.Len()+len(data) > anytlsRxBufCap {
+		s.rxCond.Wait()
+	}
 	if !s.peerEOF && !s.localClose {
-		// Cap per-stream unread buffer at 256 KiB; abort stream cleanly on overflow instead of silently corrupting middle bytes!
-		if s.rxBuf.Len()+len(data) <= 256*1024 {
-			_, _ = s.rxBuf.Write(data)
-		} else {
-			s.peerEOF = true
-			s.localClose = true
-			s.rxBuf.Reset()
-			overflow = true
-		}
+		_, _ = s.rxBuf.Write(data)
 	}
 	s.rxCond.Broadcast()
 	s.rxMu.Unlock()
-	if overflow {
-		s.sess.removeStream(s)
-		s.sess.enqueueCtrl(anytlsCmdFIN, s.id, nil)
-	}
 }
 
 func (s *anytlsStream) markPeerEOF() {
@@ -845,6 +846,7 @@ func (s *anytlsStream) Read(p []byte) (int, error) {
 	if s.rxBuf.Len() == 0 && s.rxBuf.Cap() > 16384 {
 		s.rxBuf = bytes.Buffer{}
 	}
+	s.rxCond.Broadcast() // wake a session reader waiting for buffer space
 	return n, err
 }
 

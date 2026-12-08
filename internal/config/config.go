@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -50,12 +51,15 @@ type Config struct {
 	// Transit / Relay
 	ProxyProtocol      bool
 	ForceProxyProtocol bool
-	UDPProxyProtocol   bool
-	TrustForwardedIP   bool     // explicitly trust HTTP forwarded client-IP headers from any peer
-	TrustedProxyCIDRs  []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
-	ForwardedIPHeader  string   // header selection mode: "auto" (default), "x-forwarded-for", "x-real-ip", or "cf-connecting-ip"
-	ListenIP           string
-	ListenPort         int // optional local port override (0 = follow panel server_port)
+	// FallbackAddr (host:port, e.g. 127.0.0.1:80) receives Trojan/VLESS/AnyTLS connections that fail
+	// authentication, so active probers see a normal website instead of a dropped connection.
+	FallbackAddr      string
+	UDPProxyProtocol  bool
+	TrustForwardedIP  bool     // explicitly trust HTTP forwarded client-IP headers from any peer
+	TrustedProxyCIDRs []string // specific public relay/CDN IPs, CIDRs, or "cloudflare" whose forwarded HTTP headers are trusted
+	ForwardedIPHeader string   // header selection mode: "auto" (default), "x-forwarded-for", "x-real-ip", or "cf-connecting-ip"
+	ListenIP          string
+	ListenPort        int // optional local port override (0 = follow panel server_port)
 
 	// Redis global IP limit (RESP wire protocol, zero heavy SDK)
 	RedisIPLimitEnable   bool
@@ -67,11 +71,11 @@ type Config struct {
 
 	// Dynamic speed limiter (soga dy_limit_* compatible)
 	DyLimitEnable       bool
-	DyLimitDuration     int
-	DyLimitTriggerTime  int     // seconds sustaining trigger speed
-	DyLimitTriggerSpeed float64 // Mbps threshold
-	DyLimitSpeed        float64 // Mbps throttled speed
-	DyLimitTime         int     // seconds to throttle
+	DyLimitDuration     []DyLimitWindow // optional daily time windows when dynamic limiting may trigger (empty = all day)
+	DyLimitTriggerTime  int             // seconds sustaining trigger speed
+	DyLimitTriggerSpeed float64         // Mbps threshold
+	DyLimitSpeed        float64         // Mbps throttled speed
+	DyLimitTime         int             // seconds to throttle
 	DyLimitWhiteUserIDs map[int]struct{}
 
 	// Static limits & intervals
@@ -282,7 +286,7 @@ func (c *Config) ApplyKV(key, val string) {
 	case "dy_limit_enable":
 		c.DyLimitEnable = parseBool(val, false)
 	case "dy_limit_duration":
-		c.DyLimitDuration, _ = strconv.Atoi(val)
+		c.DyLimitDuration = parseDyLimitDuration(val)
 	case "dy_limit_trigger_time":
 		if n, err := strconv.Atoi(val); err == nil && n > 0 {
 			c.DyLimitTriggerTime = n
@@ -437,6 +441,8 @@ func (c *Config) ApplyKV(key, val string) {
 		if n, err := strconv.Atoi(val); err == nil && n >= 10 {
 			c.UDPIdleSec = n
 		}
+	case "fallback_addr", "fallback":
+		c.FallbackAddr = strings.TrimSpace(val)
 	case "pprof_addr":
 		c.PprofAddr = strings.TrimSpace(val)
 	case "force_proxy_protocol":
@@ -557,7 +563,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
@@ -755,6 +761,8 @@ cert_mode=
 cert_domain=
 cert_key_length=ec-256
 force_close_ssl=false
+# Trojan/VLESS/AnyTLS 认证失败时回落到的网站地址 (如 127.0.0.1:80)，留空则静默拖住连接
+fallback_addr=
 
 # proxy protocol 与 L7 中转/CDN 透传真实 IP 配置
 proxy_protocol=false
@@ -815,4 +823,60 @@ func parseBool(s string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+// DyLimitWindow is a daily local-time window in minutes since midnight; End may be < Start (crosses midnight).
+type DyLimitWindow struct {
+	Start, End int
+}
+
+// parseDyLimitDuration parses soga-style `dy_limit_duration`, e.g. "19:00-24:00,00:00-02:00".
+// Invalid parts are ignored.
+func parseDyLimitDuration(raw string) []DyLimitWindow {
+	var out []DyLimitWindow
+	for _, part := range strings.Split(raw, ",") {
+		a, b, ok := strings.Cut(strings.TrimSpace(part), "-")
+		if !ok {
+			continue
+		}
+		start, ok1 := parseClockMinutes(a)
+		end, ok2 := parseClockMinutes(b)
+		if !ok1 || !ok2 || start == end {
+			continue
+		}
+		out = append(out, DyLimitWindow{Start: start, End: end})
+	}
+	return out
+}
+
+func parseClockMinutes(s string) (int, bool) {
+	h, m, ok := strings.Cut(strings.TrimSpace(s), ":")
+	if !ok {
+		return 0, false
+	}
+	hh, err1 := strconv.Atoi(strings.TrimSpace(h))
+	mm, err2 := strconv.Atoi(strings.TrimSpace(m))
+	if err1 != nil || err2 != nil || hh < 0 || mm < 0 || mm > 59 || hh > 24 || (hh == 24 && mm != 0) {
+		return 0, false
+	}
+	return hh*60 + mm, true
+}
+
+// InDyLimitWindow reports whether dynamic speed limiting may trigger at t.
+// With no dy_limit_duration configured it is always active.
+func (c *Config) InDyLimitWindow(t time.Time) bool {
+	if len(c.DyLimitDuration) == 0 {
+		return true
+	}
+	cur := t.Hour()*60 + t.Minute()
+	for _, w := range c.DyLimitDuration {
+		if w.Start < w.End {
+			if cur >= w.Start && cur < w.End {
+				return true
+			}
+		} else if cur >= w.Start || cur < w.End {
+			return true
+		}
+	}
+	return false
 }

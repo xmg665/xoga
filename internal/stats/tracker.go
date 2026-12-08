@@ -89,6 +89,61 @@ type UserEntry struct {
 	activeIPs   map[netip.Addr]int64 // lastSeen Unix seconds
 	remoteIPs   map[netip.Addr]struct{}
 	remoteCount atomic.Int32 // cluster-wide integer device count reported by Xboard / NewV2Board /alivelist
+	// IPs that still hold open sessions are kept alive (never pruned by TTL) so long-lived
+	// connections keep being reported to the panel and never count as a "new" device.
+	liveIPs map[netip.Addr]int32  // ip -> open session count
+	connIPs map[uint64]netip.Addr // connID -> ip
+}
+
+// trackLiveIP records that session cid belongs to ip. Caller must hold no locks.
+func (u *UserEntry) trackLiveIP(cid uint64, ip netip.Addr) {
+	if cid == 0 || !ip.IsValid() {
+		return
+	}
+	ip = ip.Unmap()
+	u.ipMu.Lock()
+	if u.liveIPs == nil {
+		u.liveIPs = make(map[netip.Addr]int32, 2)
+		u.connIPs = make(map[uint64]netip.Addr, 4)
+	}
+	u.liveIPs[ip]++
+	u.connIPs[cid] = ip
+	u.ipMu.Unlock()
+}
+
+// untrackLiveIP releases session cid and refreshes its IP's lastSeen so the device stays
+// reported for one more TTL window after its last connection closes.
+func (u *UserEntry) untrackLiveIP(cid uint64) {
+	if cid == 0 {
+		return
+	}
+	u.ipMu.Lock()
+	if ip, ok := u.connIPs[cid]; ok {
+		delete(u.connIPs, cid)
+		if n := u.liveIPs[ip] - 1; n > 0 {
+			u.liveIPs[ip] = n
+		} else {
+			delete(u.liveIPs, ip)
+		}
+		if u.activeIPs != nil {
+			u.activeIPs[ip] = time.Now().Unix()
+		}
+	}
+	u.ipMu.Unlock()
+}
+
+// pruneIPsLocked drops expired IPs that have no open sessions and refreshes IPs that do.
+// Caller must hold ipMu (write).
+func (u *UserEntry) pruneIPsLocked(now, cutoff int64) {
+	for k, ts := range u.activeIPs {
+		if u.liveIPs[k] > 0 {
+			u.activeIPs[k] = now
+			continue
+		}
+		if ts < cutoff {
+			delete(u.activeIPs, k)
+		}
+	}
 }
 
 func precomputeVMessAuth(uuid [16]byte) ([16]byte, cipher.Block, bool) {
@@ -252,7 +307,18 @@ func (u *UserEntry) UpdateLimits(speedLimitBps int64, deviceLimit int, tcpLimit 
 	u.dyWhitelisted.Store(dyWhite)
 	if u.throttledUntil.Load() <= time.Now().Unix() {
 		u.Limiter.SetBytesPerSec(speedLimitBps)
+	} else if speedLimitBps > 0 && speedLimitBps < u.Limiter.BytesPerSec() {
+		// Plan speed dropped below the active dynamic penalty: the lower limit wins.
+		u.Limiter.SetBytesPerSec(speedLimitBps)
 	}
+}
+
+// penaltyBps returns the dynamic-limit speed, never higher than the user's own plan limit.
+func penaltyBps(baseBps, throttleBps int64) int64 {
+	if baseBps > 0 && baseBps < throttleBps {
+		return baseBps
+	}
+	return throttleBps
 }
 
 func (u *UserEntry) AddUpload(n int64) {
@@ -337,6 +403,7 @@ func (u *UserEntry) AcquireSession(clientIP netip.Addr, ipTTLSec int64, redisLim
 	}
 	u.activeConns[cid] = closer
 	u.connsMu.Unlock()
+	u.trackLiveIP(cid, clientIP)
 	return cid, nil
 }
 
@@ -377,6 +444,7 @@ func (u *UserEntry) AcquireMuxSession(clientIP netip.Addr, ipTTLSec int64, redis
 	}
 	u.activeConns[cid] = closer
 	u.connsMu.Unlock()
+	u.trackLiveIP(cid, clientIP)
 	return cid, nil
 }
 
@@ -385,6 +453,7 @@ func (u *UserEntry) ReleaseMuxSession(connID uint64) {
 		return
 	}
 	u.activeMux.Add(-1)
+	u.untrackLiveIP(connID)
 	if connID > 0 {
 		u.connsMu.Lock()
 		if u.activeConns != nil {
@@ -426,6 +495,7 @@ func (u *UserEntry) AcquireUDPSession(clientIP netip.Addr, ipTTLSec int64, redis
 	}
 	u.activeConns[cid] = closer
 	u.connsMu.Unlock()
+	u.trackLiveIP(cid, clientIP)
 	return cid, nil
 }
 
@@ -434,6 +504,7 @@ func (u *UserEntry) ReleaseUDPSession(connID uint64) {
 		return
 	}
 	u.activeUDP.Add(-1)
+	u.untrackLiveIP(connID)
 	if connID > 0 {
 		u.connsMu.Lock()
 		if u.activeConns != nil {
@@ -470,6 +541,7 @@ func (u *UserEntry) ReleaseConn() {
 }
 
 func (u *UserEntry) ReleaseSession(connID uint64) {
+	u.untrackLiveIP(connID)
 	if connID > 0 {
 		u.connsMu.Lock()
 		if u.activeConns != nil {
@@ -511,11 +583,7 @@ func (u *UserEntry) checkAndTouchIP(ip netip.Addr, ttlSec int64, redisLim *redis
 	}
 
 	cutoff := now - ttlSec
-	for k, ts := range u.activeIPs {
-		if ts < cutoff {
-			delete(u.activeIPs, k)
-		}
-	}
+	u.pruneIPsLocked(now, cutoff)
 
 	if _, ok := u.activeIPs[ip]; ok {
 		u.activeIPs[ip] = now
@@ -525,6 +593,11 @@ func (u *UserEntry) checkAndTouchIP(ip netip.Addr, ttlSec int64, redisLim *redis
 	if devLimit > 0 {
 		totalDistinct := len(u.activeIPs)
 		for rip := range u.remoteIPs {
+			// The connecting IP itself may already be listed by the panel (reported earlier by this
+			// or another node): it is the same device, never an extra one.
+			if rip == ip {
+				continue
+			}
 			if _, localHas := u.activeIPs[rip]; !localHas {
 				totalDistinct++
 			}
@@ -582,11 +655,7 @@ func (u *UserEntry) SnapshotAliveIPs(ttlSec int64) []string {
 
 	u.ipMu.Lock()
 	defer u.ipMu.Unlock()
-	for k, ts := range u.activeIPs {
-		if ts < cutoff {
-			delete(u.activeIPs, k)
-		}
-	}
+	u.pruneIPsLocked(now, cutoff)
 	if len(u.activeIPs) == 0 {
 		return nil
 	}
@@ -608,6 +677,13 @@ type Tracker struct {
 	users          map[int]*UserEntry
 	retiredMu      sync.Mutex
 	retiredTraffic []TrafficDelta // final unpushed traffic harvested from expired/kicked users
+	// Entries replaced (credential rotation) or removed by the panel. Their kicked connections
+	// may still be flushing a last few bytes, so they keep being harvested until fully closed.
+	retiredUsers []*UserEntry
+}
+
+func (u *UserEntry) hasOpenSessions() bool {
+	return u.activeTCP.Load() > 0 || u.activeMux.Load() > 0 || u.activeUDP.Load() > 0
 }
 
 func NewTracker(cfg *config.Config) *Tracker {
@@ -699,6 +775,7 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 				// Credential reset/rotation: immediately sever pre-existing sessions using the old leaked secret,
 				// carry over unpushed bytes, and swap in an immutable fresh UserEntry (zero data races!).
 				existing.DisableAndKick()
+				t.retireEntryLocked(existing)
 				prevUp := existing.upBytes.Swap(0)
 				prevDown := existing.downBytes.Swap(0)
 
@@ -765,6 +842,7 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 		if _, ok := seen[id]; !ok {
 			// Immediately sever all open sockets belonging to this expired / over-quota user!
 			u.DisableAndKick()
+			t.retireEntryLocked(u)
 			up := u.upBytes.Swap(0)
 			down := u.downBytes.Swap(0)
 			if up+down > 0 {
@@ -786,6 +864,17 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 	return entries, added, updated, removed
 }
 
+// retireEntryLocked keeps a kicked entry around so bytes its closing connections still
+// count after this point are reported instead of lost.
+func (t *Tracker) retireEntryLocked(u *UserEntry) {
+	if u == nil || !u.hasOpenSessions() {
+		return
+	}
+	t.retiredMu.Lock()
+	t.retiredUsers = append(t.retiredUsers, u)
+	t.retiredMu.Unlock()
+}
+
 // HarvestTraffic atomically swaps out non-zero upload/download byte counters (including kicked users' final bytes).
 func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 	var batch []TrafficDelta
@@ -793,6 +882,23 @@ func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 	if len(t.retiredTraffic) > 0 {
 		batch = append(batch, t.retiredTraffic...)
 		t.retiredTraffic = nil
+	}
+	if len(t.retiredUsers) > 0 {
+		kept := t.retiredUsers[:0]
+		for _, u := range t.retiredUsers {
+			// Check before swapping: once no session is open, no more bytes can arrive.
+			open := u.hasOpenSessions()
+			up := u.upBytes.Swap(0)
+			down := u.downBytes.Swap(0)
+			if up+down > 0 {
+				batch = append(batch, TrafficDelta{UserID: u.ID, Upload: up, Download: down})
+			}
+			if open {
+				kept = append(kept, u)
+			}
+		}
+		clear(t.retiredUsers[len(kept):])
+		t.retiredUsers = kept
 	}
 	t.retiredMu.Unlock()
 
@@ -886,7 +992,9 @@ func (t *Tracker) TickDynamicSpeedLimit() {
 	}
 	triggerSec := int32(t.cfg.DyLimitTriggerTime)
 	throttleDur := int64(t.cfg.DyLimitTime)
-	now := time.Now().Unix()
+	nowT := time.Now()
+	now := nowT.Unix()
+	inWindow := t.cfg.InDyLimitWindow(nowT)
 
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -905,12 +1013,16 @@ func (t *Tracker) TickDynamicSpeedLimit() {
 			}
 			continue
 		}
+		if !inWindow {
+			u.overSpeedSec.Store(0)
+			continue
+		}
 		if secBytes >= triggerBps {
 			cnt := u.overSpeedSec.Add(1)
 			if cnt >= triggerSec {
 				u.throttledUntil.Store(now + throttleDur)
 				u.overSpeedSec.Store(0)
-				u.Limiter.SetBytesPerSec(throttleBps)
+				u.Limiter.SetBytesPerSec(penaltyBps(u.baseSpeedBps.Load(), throttleBps))
 			}
 		} else if u.overSpeedSec.Load() > 0 {
 			u.overSpeedSec.Add(-1)

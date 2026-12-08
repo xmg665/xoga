@@ -23,25 +23,26 @@ import (
 func (s *Server) handleTrojan(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 2048)
 
-	var hashHdr [58]byte
-	if _, err := io.ReadFull(br, hashHdr[:]); err != nil {
+	// Validate the 58-byte auth header without consuming it, so anything that is not a valid
+	// Trojan client (browser, active prober) can be handed to fallback_addr byte-for-byte.
+	hashHdr, ok, rerr := peekAuthHeader(br, 58)
+	if rerr != nil && br.Buffered() == 0 {
+		drainProbe(conn)
 		return
 	}
-	if hashHdr[56] != '\r' || hashHdr[57] != '\n' {
+	var user *stats.UserEntry
+	if ok && hashHdr[56] == '\r' && hashHdr[57] == '\n' {
+		var key [56]byte
+		copy(key[:], hashHdr[:56])
+		if idx := s.userIdx.Load(); idx != nil {
+			user = idx.ByTrojan[key]
+		}
+	}
+	if user == nil || user.IsDisabled() {
+		s.rejectWithFallback(conn, bufferedBytes(br), br)
 		return
 	}
-
-	var key [56]byte
-	copy(key[:], hashHdr[:56])
-
-	idx := s.userIdx.Load()
-	if idx == nil {
-		return
-	}
-	user, ok := idx.ByTrojan[key]
-	if !ok || user.IsDisabled() {
-		return
-	}
+	_, _ = br.Discard(58)
 
 	var cmd [1]byte
 	if _, err := io.ReadFull(br, cmd[:]); err != nil {

@@ -116,7 +116,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 				matchedUser = u.User
 				matchedKey = u.MasterKey
 				decAead = aead
-				firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]) & 0x3FFF)
+				firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]))
 			}
 		}
 	}
@@ -133,16 +133,19 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 				matchedUser = u.User
 				matchedKey = u.MasterKey
 				decAead = aead
-				firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]) & 0x3FFF)
+				firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]))
 				s.ipHints.Store(clientIP, i)
 				break
 			}
 		}
 	}
+	// AEAD spec: payload length is at most 0x3FFF; the top two bits must be zero (reject, don't mask).
 	if matchedUser == nil || firstChunkLen <= 0 || firstChunkLen > 0x3FFF {
+		drainProbe(conn)
 		return
 	}
 	if s.replay.CheckAndMark(salt[:cs.saltSize]) {
+		drainProbe(conn)
 		return
 	}
 
@@ -158,6 +161,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	firstPayload, err := decAead.Open(encChunk[:0], nonce1[:], encChunk, nil)
 	if err != nil {
 		bufpool.Put(bp)
+		drainProbe(conn)
 		return
 	}
 
@@ -223,6 +227,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 		idBlk.Decrypt(eihPlain[:], eihEnc[:])
 		entry, ok := idx.SSEIHMap[eihPlain]
 		if !ok {
+			drainProbe(conn)
 			return
 		}
 		matchedUser = entry.User
@@ -246,6 +251,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 
 	if decAEAD != nil {
 		if _, err := decAEAD.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err != nil {
+			drainProbe(conn)
 			return
 		}
 	} else {
@@ -265,19 +271,23 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 			}
 		}
 		if matchedUser == nil {
+			drainProbe(conn)
 			return
 		}
 	}
 
 	// Verify SS2022 header type == 0 (client stream) and timestamp within +-30 seconds
 	if fixedPlain[0] != 0x00 {
+		drainProbe(conn)
 		return
 	}
 	ts := int64(binary.BigEndian.Uint64(fixedPlain[1:9]))
 	if math.Abs(float64(time.Now().Unix()-ts)) > 30 {
+		drainProbe(conn)
 		return
 	}
 	if s.replay.CheckAndMark(reqSalt[:cs.saltSize]) {
+		drainProbe(conn)
 		return
 	}
 	varHdrLen := int(binary.BigEndian.Uint16(fixedPlain[9:11]))
@@ -406,8 +416,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 		incNonce(&c.readNonce)
 
 		chunkLen := int(binary.BigEndian.Uint16(lenPlain[:]))
-		if !c.is2022 {
-			chunkLen &= 0x3FFF
+		if !c.is2022 && chunkLen > 0x3FFF {
+			// Top two bits must be zero for classic AEAD: treat as a corrupted stream.
+			return 0, errors.New("shadowsocks: invalid AEAD chunk length")
 		}
 		if chunkLen == 0 {
 			return 0, io.EOF
@@ -561,7 +572,7 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 	defer s.wg.Done()
 	cs := s.ssSpec
 	if cs.is2022 {
-		// Classic UDP relay handles AEAD ciphers; SS2022 UDP skipped cleanly if unused
+		s.serveSS2022UDP(pc)
 		return
 	}
 

@@ -95,8 +95,10 @@ install_xoga() {
 
     # Support archives packed either flat or with top-level xoga/ directory
     if [[ -d "${tmp_stage}/xoga" && -f "${tmp_stage}/xoga/xoga" ]]; then
-        mv "${tmp_stage}/xoga/"* "${tmp_stage}/"
-        rmdir "${tmp_stage}/xoga" 2>/dev/null || true
+        # Rename the top-level dir first: moving xoga/xoga onto the existing xoga/ dir would fail.
+        mv "${tmp_stage}/xoga" "${tmp_stage}/.xoga-pkg"
+        mv "${tmp_stage}/.xoga-pkg/"* "${tmp_stage}/"
+        rm -rf "${tmp_stage}/.xoga-pkg"
     fi
     if [[ ! -f "${tmp_stage}/xoga" ]]; then
         echo -e "${red}安装包内未找到 xoga 可执行文件${plain}"
