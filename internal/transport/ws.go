@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -446,6 +447,8 @@ type WSAcceptOptions struct {
 	TrustAllForwarded bool
 	TrustedCIDRs      []netip.Prefix
 	HeaderMode        ForwardedIPHeaderMode
+	// Heartbeat, when > 0, sends a WebSocket Ping after this much write inactivity.
+	Heartbeat time.Duration
 	// CaptureRejects returns a *WSRejectError carrying the request bytes read so far instead
 	// of answering 404/400, so the caller can relay the request to a fallback website.
 	CaptureRejects bool
@@ -652,13 +655,15 @@ func AcceptWebSocketWithOptions(c net.Conn, o WSAcceptOptions) (net.Conn, error)
 		}
 	}
 
-	return &wsConn{
+	wc := &wsConn{
 		Conn:       c,
 		rawWriter:  unwrapRawWriter(c),
 		br:         br,
 		remoteAddr: remoteAddr,
 		pending:    earlyData,
-	}, nil
+	}
+	wc.startHeartbeat(o.Heartbeat)
+	return wc, nil
 }
 
 func decodeBase64Flexible(s string) ([]byte, error) {
@@ -713,6 +718,49 @@ type wsConn struct {
 	writeMu       sync.Mutex
 	deadlineMu    sync.Mutex
 	writeDeadline time.Time
+
+	lastWrite atomic.Int64 // unix nanos of the last data frame written (heartbeat skips busy conns)
+	hbMu      sync.Mutex
+	hbTimer   *time.Timer
+	hbClosed  bool
+}
+
+// startHeartbeat sends a WebSocket Ping every `every` while no data is being written, so CDNs
+// and reverse proxies with idle timeouts keep the connection open. It uses a self-rearming
+// timer instead of a goroutine, so an idle heartbeat costs no goroutine stack.
+func (w *wsConn) startHeartbeat(every time.Duration) {
+	if every <= 0 {
+		return
+	}
+	w.lastWrite.Store(time.Now().UnixNano())
+	var tick func()
+	tick = func() {
+		if since := time.Duration(time.Now().UnixNano() - w.lastWrite.Load()); since < every {
+			w.rearmHeartbeat(every-since, tick)
+			return
+		}
+		if w.writeMu.TryLock() {
+			w.writeMu.Unlock()
+			if err := w.writeControlFrame(0x9, nil); err != nil {
+				return
+			}
+		}
+		w.rearmHeartbeat(every, tick)
+	}
+	w.rearmHeartbeat(every, tick)
+}
+
+func (w *wsConn) rearmHeartbeat(d time.Duration, f func()) {
+	w.hbMu.Lock()
+	defer w.hbMu.Unlock()
+	if w.hbClosed {
+		return
+	}
+	if w.hbTimer == nil {
+		w.hbTimer = time.AfterFunc(d, f)
+	} else {
+		w.hbTimer.Reset(d)
+	}
 }
 
 func (w *wsConn) IsBufferedStream() bool { return true }
@@ -720,6 +768,12 @@ func (w *wsConn) IsBufferedStream() bool { return true }
 func (w *wsConn) NetConn() net.Conn { return w.Conn }
 
 func (w *wsConn) Close() error {
+	w.hbMu.Lock()
+	w.hbClosed = true
+	if w.hbTimer != nil {
+		w.hbTimer.Stop()
+	}
+	w.hbMu.Unlock()
 	err := w.Conn.Close()
 	w.closeOnce.Do(func() {
 		w.readMu.Lock()
@@ -952,6 +1006,7 @@ func (w *wsConn) Write(p []byte) (int, error) {
 	if _, err := bufs.WriteTo(w.rawWriter); err != nil {
 		return 0, err
 	}
+	w.lastWrite.Store(time.Now().UnixNano())
 	return n, nil
 }
 
@@ -985,6 +1040,7 @@ func (w *wsConn) WritePrependWSFrame(buf []byte, payloadOffset int) error {
 	}
 
 	frame := buf[hdrStart:]
+	w.lastWrite.Store(time.Now().UnixNano())
 	for len(frame) > 0 {
 		nw, err := w.rawWriter.Write(frame)
 		if err != nil {

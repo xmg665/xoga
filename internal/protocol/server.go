@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -300,10 +301,14 @@ type Server struct {
 	trustedProxyCIDRs []netip.Prefix
 	forwardedIPHeader transport.ForwardedIPHeaderMode
 
-	ipHints ipHintCache
-	hotRing hotUserRing
-	replay  replayFilter
-	legacy  legacyAuthCache
+	ipHints  ipHintCache
+	hotRing  hotUserRing
+	replay   replayFilter
+	authBans authBanList
+
+	hy2MasqOnce    sync.Once
+	hy2MasqHandler http.Handler
+	legacy         legacyAuthCache
 
 	userIdx atomic.Pointer[UserIndex]
 	aclEng  atomic.Pointer[acl.Engine]
@@ -470,7 +475,7 @@ func (s *Server) Start() error {
 		return s.startHysteria2(addr)
 	}
 
-	rawLn, err := listenTCP(context.Background(), addr)
+	rawLn, err := listenTCP(context.Background(), addr, s.cfg.MPTCP)
 	if err != nil {
 		return err
 	}
@@ -609,6 +614,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			TrustedCIDRs:      s.trustedProxyCIDRs,
 			HeaderMode:        s.forwardedIPHeader,
 			CaptureRejects:    s.cfg.FallbackAddr != "" || len(s.cfg.FallbackRules) > 0,
+			Heartbeat:         time.Duration(s.cfg.WSHeartbeat) * time.Second,
 		}
 		if s.cfg.WSCheckHost && strings.TrimSpace(s.spec.WSHost) != "" {
 			opts.ExpectedHosts = strings.Split(s.spec.WSHost, ",")
@@ -624,6 +630,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 		conn = wsConn
+	}
+	if s.isBanned(conn) {
+		drainProbe(conn)
+		return
 	}
 
 	switch s.spec.Protocol {
@@ -807,6 +817,15 @@ func (s *Server) connectAndRelay(clientConn net.Conn, user *stats.UserEntry, des
 	}
 	defer user.ReleaseSession(connID)
 
+	if uot, v2 := isUoTTarget(destHost); uot {
+		var c net.Conn = clientConn
+		if len(preread) > 0 {
+			c = &prefixedConn{Conn: clientConn, prefix: append([]byte(nil), preread...)}
+		}
+		_ = clientConn.SetDeadline(time.Time{})
+		s.serveUoT(c, user, v2)
+		return
+	}
 	s.connectStreamNoAcquire(clientConn, user, destHost, destPort, preread, nil)
 }
 
@@ -879,6 +898,7 @@ func (s *Server) connectStreamNoAcquire(
 	}
 
 	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	route = s.applyAutoOutIP(route, clientConn.LocalAddr())
 	remoteConn, err := relay.DialOutbound(dialCtx, effectiveHost, destPort, route, s.dnsRes, 10*time.Second)
 	cancel()
 	if onDial != nil {

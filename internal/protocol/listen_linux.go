@@ -11,7 +11,7 @@ import (
 
 const tcpFastOpenLinux = 23 // TCP_FASTOPEN on Linux
 
-func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
+func listenTCP(ctx context.Context, addr string, mptcp bool) (net.Listener, error) {
 	lc := net.ListenConfig{
 		KeepAlive: 45 * time.Second,
 		Control: func(_, _ string, c syscall.RawConn) error {
@@ -23,6 +23,9 @@ func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
 			})
 			return nil
 		},
+	}
+	if mptcp {
+		lc.SetMultipathTCP(true)
 	}
 	return lc.Listen(ctx, "tcp", addr)
 }

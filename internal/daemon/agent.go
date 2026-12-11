@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -140,6 +141,7 @@ type nodeWorker struct {
 	pendingServer *protocol.Server
 	curUsers      []*stats.UserEntry
 	shutdownAt    atomic.Int64 // UnixNano recorded when ctx cancels, bounding total shutdown < 30s
+	unsentOnDisk  bool         // a traffic-pending file holds traffic not yet accepted by the panel
 
 	// Optional overrides for fast deterministic unit tests (0 = production defaults).
 	pushTrafficTimeout   time.Duration
@@ -182,11 +184,12 @@ func (w *nodeWorker) retryInterval() time.Duration {
 // Agent orchestrates panel synchronization, RCU hot-reload of users & ACLs,
 // atomic traffic push, multi-node aggregation, and Go runtime memory/GC bounds.
 type Agent struct {
-	cfg     *config.Config
-	dnsRes  *dns.Resolver
-	baseACL *acl.Engine
-	aclPool *sharedACLPool
-	workers []*nodeWorker
+	remoteRules []remoteRule
+	cfg         *config.Config
+	dnsRes      *dns.Resolver
+	baseACL     *acl.Engine
+	aclPool     *sharedACLPool
+	workers     []*nodeWorker
 }
 
 func NewAgent(cfg *config.Config) (*Agent, error) {
@@ -200,6 +203,8 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 		maxPerHost = min(len(nodeIDs), 16)
 	}
 	httpCli := panel.NewKeepAliveHTTPClient(maxPerHost)
+
+	remoteRules := setupRemoteRules(cfg, &http.Client{Timeout: 20 * time.Second})
 
 	dnsRes := dns.NewResolver(cfg.DNSConfigPath, cfg.DNSConfigURL, cfg.DefaultDNS, cfg.DNSStrategy)
 	dnsRes.SetCacheMinutes(cfg.DNSCacheTime)
@@ -215,7 +220,7 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 		if err != nil {
 			return nil, err
 		}
-		workers = append(workers, &nodeWorker{
+		w := &nodeWorker{
 			nodeID:  nid,
 			cfg:     nodeCfg,
 			client:  cli,
@@ -223,15 +228,18 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 			dnsRes:  dnsRes,
 			baseACL: baseACL,
 			aclPool: aclPool,
-		})
+		}
+		w.restoreUnsentTraffic()
+		workers = append(workers, w)
 	}
 
 	return &Agent{
-		cfg:     cfg,
-		dnsRes:  dnsRes,
-		baseACL: baseACL,
-		aclPool: aclPool,
-		workers: workers,
+		remoteRules: remoteRules,
+		cfg:         cfg,
+		dnsRes:      dnsRes,
+		baseACL:     baseACL,
+		aclPool:     aclPool,
+		workers:     workers,
 	}, nil
 }
 
@@ -261,6 +269,11 @@ func (a *Agent) applyRuntimeTuning() {
 
 func (a *Agent) Run(ctx context.Context) error {
 	a.applyRuntimeTuning()
+	every := time.Duration(a.cfg.RulesUpdateInterval) * time.Second
+	if every <= 0 {
+		every = time.Duration(max(a.cfg.CheckInterval, 10)) * time.Second
+	}
+	go refreshRemoteRules(ctx, a.remoteRules, every, &http.Client{Timeout: 20 * time.Second})
 
 	// Parallel bounded bootstrap across all configured node_ids (up to 6 concurrent syncs)
 	var wg sync.WaitGroup
@@ -566,7 +579,11 @@ func (w *nodeWorker) pushToPanel(ctx context.Context) {
 		return
 	}
 
-	batch := w.tracker.HarvestTraffic(1024)
+	minBytes := int64(1024)
+	if w.cfg.SubmitMinTrafficKB > 0 {
+		minBytes = int64(w.cfg.SubmitMinTrafficKB) * 1024
+	}
+	batch := w.tracker.HarvestTraffic(minBytes)
 	if len(batch) > 0 {
 		// Use a detached bounded context for already-started PushTraffic so SIGTERM mid-push
 		// never cancels an in-flight traffic report (which would risk double counting on
@@ -577,12 +594,16 @@ func (w *nodeWorker) pushToPanel(ctx context.Context) {
 		if err != nil {
 			if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
 				logger.Warnf("[node %d] PushTraffic (%d users) timed out during shutdown; skipping rollback to avoid double counting: %v", w.nodeID, len(batch), err)
+				w.clearUnsentTraffic()
 			} else {
 				logger.Warnf("[node %d] PushTraffic (%d users) failed, rolling back counters: %v", w.nodeID, len(batch), err)
 				w.tracker.RollbackTraffic(batch)
+				w.saveUnsentTraffic(batch)
+				w.unsentOnDisk = true
 			}
 		} else {
 			logger.Debugf("[node %d] Pushed traffic for %d active users", w.nodeID, len(batch))
+			w.clearUnsentTraffic()
 		}
 	}
 
@@ -631,10 +652,18 @@ func (w *nodeWorker) shutdown() {
 	flushCtx, cancel := context.WithTimeout(context.Background(), w.flushTimeout())
 	defer cancel()
 	if err := w.client.PushTraffic(flushCtx, batch); err != nil {
-		logger.Warnf("[node %d] Final traffic flush failed, %d users' traffic lost: %v", w.nodeID, len(batch), err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			// The panel may have applied it; resending could double count.
+			logger.Warnf("[node %d] Final traffic flush timed out, %d users' traffic not resent: %v", w.nodeID, len(batch), err)
+			w.clearUnsentTraffic()
+			return
+		}
+		logger.Warnf("[node %d] Final traffic flush failed, saving %d users' traffic for the next start: %v", w.nodeID, len(batch), err)
+		w.saveUnsentTraffic(batch)
 		return
 	}
 	logger.Infof("[node %d] Final traffic flush pushed %d users", w.nodeID, len(batch))
+	w.clearUnsentTraffic()
 }
 
 func listenerNeedsRestart(oldSpec, newSpec *panel.NodeSpec) bool {

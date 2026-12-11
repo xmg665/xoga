@@ -223,6 +223,9 @@ func (s *Server) handleVMess(conn net.Conn) {
 	vmConn, user, destHost, destPort, cmd, reason := s.handshakeVMess(conn)
 	if reason != "" {
 		logger.Debugf("VMess handshake rejected: node=%d peer=%s stage=%s", s.cfg.NodeID, conn.RemoteAddr(), reason)
+		if strings.HasPrefix(reason, "auth_no_user_match") {
+			s.noteAuthFailure(conn)
+		}
 		return
 	}
 	defer vmConn.releaseReadBuf()
