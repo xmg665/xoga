@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -192,7 +194,7 @@ func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			user = idx.LookupPassword(cred)
 		}
 		if user == nil || user.IsDisabled() {
-			http.NotFound(w, r)
+			h.srv.hy2Masquerade(w, r)
 			return
 		}
 
@@ -214,9 +216,49 @@ func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Standard HTTP/3 masquerade response for unauthenticated active probers
+	// Unauthenticated requests (browsers, active probers) see the masquerade site.
+	h.srv.hy2Masquerade(w, r)
+}
+
+// hy2Masquerade answers a request that is not a valid Hysteria 2 auth like an ordinary
+// HTTP/3 website: hy2_masquerade=https://example.com reverse-proxies that site,
+// hy2_masquerade=file:/var/www serves static files, and the default is an nginx-style 404.
+func (s *Server) hy2Masquerade(w http.ResponseWriter, r *http.Request) {
+	s.hy2MasqOnce.Do(func() { s.hy2MasqHandler = buildHy2Masquerade(s.cfg.Hy2Masquerade) })
+	if s.hy2MasqHandler != nil {
+		s.hy2MasqHandler.ServeHTTP(w, r)
+		return
+	}
 	w.Header().Set("Server", "nginx")
 	http.NotFound(w, r)
+}
+
+func buildHy2Masquerade(spec string) http.Handler {
+	spec = strings.TrimSpace(spec)
+	switch {
+	case spec == "":
+		return nil
+	case strings.HasPrefix(spec, "file:"):
+		return http.FileServer(http.Dir(strings.TrimPrefix(spec, "file:")))
+	case strings.HasPrefix(spec, "http://"), strings.HasPrefix(spec, "https://"):
+		u, err := url.Parse(spec)
+		if err != nil || u.Host == "" {
+			logger.Warnf("invalid hy2_masquerade %q: %v", spec, err)
+			return nil
+		}
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(u)
+				pr.Out.Host = u.Host
+			},
+			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+				w.WriteHeader(http.StatusBadGateway)
+			},
+		}
+		return rp
+	}
+	logger.Warnf("unsupported hy2_masquerade %q (use https://site or file:/dir)", spec)
+	return nil
 }
 
 // hy2ServerTxBps returns how fast the server may send to this client (bytes/s), as the official
@@ -419,6 +461,7 @@ func (h *hy2ConnState) handleTCPStream(qstr *quic.Stream) {
 	}
 
 	dialCtx, cancel := context.WithTimeout(h.qconn.Context(), 10*time.Second)
+	route = h.srv.applyAutoOutIP(route, h.qconn.LocalAddr())
 	remoteConn, err := relay.DialOutbound(dialCtx, effectiveHost, destPort, route, h.srv.dnsRes, 10*time.Second)
 	cancel()
 	if err != nil {

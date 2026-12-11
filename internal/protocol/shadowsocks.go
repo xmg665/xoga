@@ -166,25 +166,37 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	}
 
 	if matchedUser == nil {
-		for i := range idx.SSUsers {
+		i := parallelFind(len(idx.SSUsers), s.ssSearchWorkers(), func(i int) bool {
+			var sk [32]byte
+			var pl [2]byte
+			var zn [12]byte
+			deriveSSSubkey(cs, idx.SSUsers[i].MasterKey, salt[:cs.saltSize], sk[:cs.keySize])
+			aead, err := cs.makeAEAD(sk[:cs.keySize])
+			if err != nil {
+				return false
+			}
+			_, err = aead.Open(pl[:0], zn[:], firstLenEnc[:], nil)
+			return err == nil
+		})
+		if i >= 0 {
 			u := &idx.SSUsers[i]
 			deriveSSSubkey(cs, u.MasterKey, salt[:cs.saltSize], subkey[:cs.keySize])
-			aead, err := cs.makeAEAD(subkey[:cs.keySize])
-			if err != nil {
-				continue
-			}
-			if _, err := aead.Open(plainLen[:0], zeroNonce[:], firstLenEnc[:], nil); err == nil {
-				matchedUser = u.User
-				matchedKey = u.MasterKey
-				decAead = aead
-				firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]))
-				s.ipHints.Store(clientIP, i)
-				break
+			if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
+				if _, err := aead.Open(plainLen[:0], zeroNonce[:], firstLenEnc[:], nil); err == nil {
+					matchedUser = u.User
+					matchedKey = u.MasterKey
+					decAead = aead
+					firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]))
+					s.ipHints.Store(clientIP, i)
+				}
 			}
 		}
 	}
 	// AEAD spec: payload length is at most 0x3FFF; the top two bits must be zero (reject, don't mask).
 	if matchedUser == nil || firstChunkLen <= 0 || firstChunkLen > 0x3FFF {
+		if matchedUser == nil {
+			s.noteAuthFailure(conn)
+		}
 		drainProbe(conn)
 		return
 	}
@@ -271,6 +283,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 		idBlk.Decrypt(eihPlain[:], eihEnc[:])
 		entry, ok := idx.SSEIHMap[eihPlain]
 		if !ok {
+			s.noteAuthFailure(conn)
 			drainProbe(conn)
 			return
 		}
@@ -300,21 +313,31 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 		}
 	} else {
 		var subkey [32]byte
-		for i := range idx.SSUsers {
+		i := parallelFind(len(idx.SSUsers), s.ssSearchWorkers(), func(i int) bool {
+			var sk [32]byte
+			var fp [11]byte
+			var zn [12]byte
+			deriveSSSubkey(cs, idx.SSUsers[i].MasterKey, reqSalt[:cs.saltSize], sk[:cs.keySize])
+			aead, err := cs.makeAEAD(sk[:cs.keySize])
+			if err != nil {
+				return false
+			}
+			_, err = aead.Open(fp[:0], zn[:], fixedEnc[:], nil)
+			return err == nil
+		})
+		if i >= 0 {
 			u := &idx.SSUsers[i]
 			deriveSSSubkey(cs, u.MasterKey, reqSalt[:cs.saltSize], subkey[:cs.keySize])
-			aead, err := cs.makeAEAD(subkey[:cs.keySize])
-			if err != nil {
-				continue
-			}
-			if _, err := aead.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err == nil {
-				matchedUser = u.User
-				sessionKey = u.MasterKey
-				decAEAD = aead
-				break
+			if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
+				if _, err := aead.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err == nil {
+					matchedUser = u.User
+					sessionKey = u.MasterKey
+					decAEAD = aead
+				}
 			}
 		}
 		if matchedUser == nil {
+			s.noteAuthFailure(conn)
 			drainProbe(conn)
 			return
 		}

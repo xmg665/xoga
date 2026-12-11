@@ -40,6 +40,7 @@ func drainProbe(conn net.Conn) {
 // relayed to that address and its reply is sent back, so a prober sees an ordinary website.
 // Otherwise the connection is drained silently.
 func (s *Server) rejectWithFallback(conn net.Conn, consumed []byte, rest io.Reader) {
+	s.noteAuthFailure(conn)
 	addr := s.pickFallbackAddr(conn, consumed)
 	if addr == "" {
 		drainProbe(conn)

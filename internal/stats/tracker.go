@@ -101,7 +101,7 @@ func (u *UserEntry) trackLiveIP(cid uint64, ip netip.Addr) {
 	if cid == 0 || !ip.IsValid() {
 		return
 	}
-	ip = ip.Unmap()
+	ip = deviceKey(ip)
 	u.ipMu.Lock()
 	if u.liveIPs == nil {
 		u.liveIPs = make(map[netip.Addr]int32, 2)
@@ -591,7 +591,7 @@ func (u *UserEntry) checkAndTouchIP(ip netip.Addr, ttlSec int64, redisLim *redis
 	if !ip.IsValid() {
 		return nil
 	}
-	ip = ip.Unmap()
+	ip = deviceKey(ip)
 	now := time.Now().Unix()
 	devLimit := int(u.deviceLimit.Load())
 
@@ -720,7 +720,34 @@ func (u *UserEntry) hasOpenSessions() bool {
 	return u.activeTCP.Load() > 0 || u.activeMux.Load() > 0 || u.activeUDP.Load() > 0
 }
 
+var ipLimitPrefixV4, ipLimitPrefixV6 atomic.Int32
+
+// deviceKey maps a client IP to the address that counts as one device. With
+// user_ip_limit_cidr_prefix_v6=64 (for example) every IPv6 privacy address a phone rotates
+// through inside its /64 is one device instead of many.
+func deviceKey(ip netip.Addr) netip.Addr {
+	ip = ip.Unmap()
+	bits := 0
+	if ip.Is4() {
+		bits = int(ipLimitPrefixV4.Load())
+		if bits <= 0 || bits >= 32 {
+			return ip
+		}
+	} else {
+		bits = int(ipLimitPrefixV6.Load())
+		if bits <= 0 || bits >= 128 {
+			return ip
+		}
+	}
+	if p, err := ip.Prefix(bits); err == nil {
+		return p.Addr()
+	}
+	return ip
+}
+
 func NewTracker(cfg *config.Config) *Tracker {
+	ipLimitPrefixV4.Store(int32(cfg.IPLimitPrefixV4))
+	ipLimitPrefixV6.Store(int32(cfg.IPLimitPrefixV6))
 	t := &Tracker{
 		cfg:         cfg,
 		NodeLimiter: limiter.NewBucketMbps(cfg.NodeSpeedLimit),

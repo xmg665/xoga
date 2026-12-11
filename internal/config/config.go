@@ -109,6 +109,7 @@ type Config struct {
 	Hy2Congestion      string // "bbr" (default) or "reno": used when the client declares no bandwidth
 	Hy2DownMbps        int
 	Hy2IgnoreClientBW  bool
+	Hy2Masquerade      string // https://site to reverse-proxy, or file:/dir, for non-Hysteria HTTP/3 requests
 	AnyTLSPadding      string
 	DefaultDNS         []string
 	DNSStrategy        string // ipv4_first, ipv6_first, ipv4_only, ipv6_only
@@ -132,6 +133,26 @@ type Config struct {
 	ConnIdleSec    int    // Idle TCP stream timeout in seconds (default 300)
 	UDPIdleSec     int    // Idle UDP session timeout in seconds (default 60)
 	PprofAddr      string // Optional localhost pprof address (e.g. 127.0.0.1:16060)
+
+	// heki-compatible extras
+	AutoOutIP            bool   // auto_out_ip: direct outbound leaves from the inbound local IP (源进源出)
+	MPTCP                bool   // mptcp: accept Multipath TCP on TCP listeners
+	WSHeartbeat          int    // ws_heartbeat: seconds between server WebSocket pings (0 = off)
+	SSDecryptConcurrency int    // ss_decrypt_concurrency: goroutines for classic SS multi-user key search (0 = auto)
+	InvalidAccessEnable  bool   // ban client IPs after repeated failed authentications
+	InvalidAccessCount   int    // failures within InvalidAccessWindow that trigger a ban
+	InvalidAccessWindow  int    // seconds
+	InvalidAccessBanSec  int    // seconds
+	IPLimitPrefixV4      int    // user_ip_limit_cidr_prefix_v4: count IPv4 devices per /N (32 = per IP)
+	IPLimitPrefixV6      int    // user_ip_limit_cidr_prefix_v6: count IPv6 devices per /N (128 = per IP)
+	BlockListURL         string // remote blockList (replaces the local file when it loads)
+	WhiteListURL         string // remote whiteList
+	RoutesURL            string // remote routes.toml
+	RulesUpdateInterval  int    // seconds between remote rule refreshes (default check_interval)
+	SubmitMinTrafficKB   int    // submit_traffic_min_traffic: per-user bytes (KB) below which traffic waits for the next cycle
+	TrafficStateDir      string // directory for unsent-traffic state (survives restarts); "" = config dir, "false" = off
+
+	fbHost, fbPort string // heki-style *_fallback_addr / *_fallback_port pairs
 
 	// Raw key-value preservation for `xoga config` editing
 	RawPath string
@@ -161,6 +182,11 @@ func Default() *Config {
 		GCPercent:           100,
 		ConnIdleSec:         120,
 		UDPIdleSec:          60,
+		InvalidAccessCount:  30,
+		InvalidAccessWindow: 60,
+		InvalidAccessBanSec: 600,
+		IPLimitPrefixV4:     32,
+		IPLimitPrefixV6:     128,
 	}
 }
 
@@ -206,6 +232,19 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+func (c *Config) applyFallbackPair() {
+	if c.fbHost == "" {
+		return
+	}
+	if _, _, err := net.SplitHostPort(c.fbHost); err == nil {
+		c.FallbackAddr = c.fbHost
+		return
+	}
+	if p, err := strconv.Atoi(c.fbPort); err == nil && p > 0 && p < 65536 {
+		c.FallbackAddr = net.JoinHostPort(c.fbHost, c.fbPort)
+	}
 }
 
 func (c *Config) ApplyKV(key, val string) {
@@ -272,8 +311,84 @@ func (c *Config) ApplyKV(key, val string) {
 		} else {
 			c.ForwardedIPHeader = strings.ToLower(strings.TrimSpace(val))
 		}
-	case "listen_ip":
-		c.ListenIP = val
+	case "listen_ip", "listen":
+		if v := strings.TrimSpace(val); strings.EqualFold(v, "all") {
+			c.ListenIP = ""
+		} else {
+			c.ListenIP = v
+		}
+	case "auto_out_ip":
+		c.AutoOutIP = parseBool(val, false)
+	case "mptcp":
+		c.MPTCP = parseBool(val, false)
+	case "ws_heartbeat":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 && n <= 86400 {
+			c.WSHeartbeat = n
+		}
+	case "ss_decrypt_concurrency":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 && n <= 256 {
+			c.SSDecryptConcurrency = n
+		}
+	case "invalid_access_enable", "vmess_aead_invalid_access_enable", "ss_invalid_access_enable", "anytls_invalid_access_enable":
+		c.InvalidAccessEnable = parseBool(val, false)
+	case "invalid_access_count", "vmess_aead_invalid_access_count", "ss_invalid_access_count", "anytls_invalid_access_count":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			c.InvalidAccessCount = n
+		}
+	case "invalid_access_duration", "vmess_aead_invalid_access_duration", "ss_invalid_access_duration", "anytls_invalid_access_duration":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			c.InvalidAccessWindow = n
+		}
+	case "invalid_access_forbidden_time", "vmess_aead_invalid_access_forbidden_time", "ss_invalid_access_forbidden_time", "anytls_invalid_access_forbidden_time":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			c.InvalidAccessBanSec = n
+		}
+	case "user_ip_limit_cidr_prefix_v4":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 8 && n <= 32 {
+			c.IPLimitPrefixV4 = n
+		}
+	case "user_ip_limit_cidr_prefix_v6":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 16 && n <= 128 {
+			c.IPLimitPrefixV6 = n
+		}
+	case "block_list_url":
+		c.BlockListURL = strings.TrimSpace(val)
+	case "white_list_url":
+		c.WhiteListURL = strings.TrimSpace(val)
+	case "routes_url":
+		c.RoutesURL = strings.TrimSpace(val)
+	case "rules_update_interval":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 10 {
+			c.RulesUpdateInterval = n
+		}
+	case "submit_traffic_min_traffic":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
+			c.SubmitMinTrafficKB = n
+		}
+	case "traffic_state_dir", "ip_user_cache_save_dir":
+		c.TrafficStateDir = strings.TrimSpace(val)
+	case "tcp_timeout": // heki: minutes, 0 = never
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
+			if n == 0 {
+				c.ConnIdleSec = 7 * 24 * 3600
+			} else {
+				c.ConnIdleSec = max(15, n*60)
+			}
+		}
+	case "udp_timeout": // heki: minutes, 0 = protocol default
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+			c.UDPIdleSec = n * 60
+		}
+	case "force_vmess_aead":
+		if parseBool(val, false) {
+			c.VMessAuthMode = "aead"
+		}
+	case "v2ray_fallback_addr", "trojan_remote_addr", "anytls_fallback_addr":
+		c.fbHost = strings.TrimSpace(val)
+		c.applyFallbackPair()
+	case "v2ray_fallback_port", "trojan_remote_port", "anytls_fallback_port":
+		c.fbPort = strings.TrimSpace(val)
+		c.applyFallbackPair()
 	case "listen_port":
 		c.ListenPort, _ = strconv.Atoi(val)
 	case "redis_ip_limit_enable", "redis_enable":
@@ -381,14 +496,16 @@ func (c *Config) ApplyKV(key, val string) {
 				c.RealityServerNames = append(c.RealityServerNames, s)
 			}
 		}
-	case "hy2_obfs", "obfs":
+	case "hy2_obfs", "obfs", "hysteria_obfs_type":
 		c.Hy2Obfs = strings.ToLower(strings.TrimSpace(val))
-	case "hy2_obfs_password", "obfs_password":
+	case "hy2_obfs_password", "obfs_password", "hysteria_obfs_password":
 		c.Hy2ObfsPassword = strings.TrimSpace(val)
-	case "hy2_up_mbps", "up_mbps":
+	case "hy2_up_mbps", "up_mbps", "hysteria_up_mbps":
 		c.Hy2UpMbps, _ = strconv.Atoi(strings.TrimSpace(val))
-	case "hy2_down_mbps", "down_mbps":
+	case "hy2_down_mbps", "down_mbps", "hysteria_down_mbps":
 		c.Hy2DownMbps, _ = strconv.Atoi(strings.TrimSpace(val))
+	case "hy2_masquerade", "hysteria_masquerade":
+		c.Hy2Masquerade = strings.TrimSpace(val)
 	case "hy2_congestion", "congestion":
 		c.Hy2Congestion = strings.ToLower(strings.TrimSpace(val))
 	case "hy2_ignore_client_bandwidth", "ignore_client_bandwidth":
@@ -413,13 +530,13 @@ func (c *Config) ApplyKV(key, val string) {
 		if val != "" {
 			c.DNSStrategy = strings.ToLower(val)
 		}
-	case "dns_config_url":
+	case "dns_config_url", "dns_rules_url":
 		c.DNSConfigURL = strings.TrimSpace(val)
 	case "domain_sniff":
 		c.DomainSniff = parseBool(val, true)
 	case "force_domain_sniff":
 		c.ForceDomainSniff = parseBool(val, false)
-	case "dns_file", "dns_config_file":
+	case "dns_file", "dns_config_file", "dns_rules_file":
 		c.DNSConfigPath = val
 	case "log_level":
 		if val != "" {
@@ -575,6 +692,11 @@ var knownEnvKeys = []string{
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
 	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr", "fallback_rules",
+	"listen", "auto_out_ip", "mptcp", "ws_heartbeat", "ss_decrypt_concurrency",
+	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
+	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",
+	"rules_update_interval", "submit_traffic_min_traffic", "traffic_state_dir", "tcp_timeout", "udp_timeout",
+	"force_vmess_aead", "dns_rules_url", "dns_rules_file", "hy2_masquerade", "hysteria_masquerade",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
@@ -784,6 +906,23 @@ trust_forwarded_ip=false
 # ws 传输: 校验 Host 头必须等于面板配置的 host（多个用逗号分隔），不匹配的请求交给回落/返回 404
 # 注意: 前置 nginx 反代时需 proxy_set_header Host $host，否则请保持 false
 ws_check_host=false
+
+# 源进源出、防爆破、远程规则等（参考 heki，同名键可直接沿用）
+auto_out_ip=false
+mptcp=false
+ws_heartbeat=0
+ss_decrypt_concurrency=0
+invalid_access_enable=false
+invalid_access_count=30
+invalid_access_duration=60
+invalid_access_forbidden_time=600
+user_ip_limit_cidr_prefix_v4=32
+user_ip_limit_cidr_prefix_v6=128
+block_list_url=
+white_list_url=
+routes_url=
+traffic_state_dir=
+hy2_masquerade=
 # 指定信任的公网 L7 中转/CDN IP 或 CIDR（逗号分隔，支持 cloudflare 简写）
 trusted_proxy_cidrs=
 # 转发 IP 头选择策略: auto(默认: CF边缘优先CF-Connecting-IP，其他L7中转优先X-Forwarded-For防伪造) / x-forwarded-for / x-real-ip / cf-connecting-ip

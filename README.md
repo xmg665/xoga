@@ -149,6 +149,29 @@ fallback_addr=               # Trojan/VLESS/AnyTLS 认证失败时回落到的�
 fallback_rules=              # 按条件回落，按顺序匹配: sni:blog.example.com=127.0.0.1:8081;alpn:h2=127.0.0.1:8443;path:/api=127.0.0.1:9000
 ws_check_host=false          # ws 传输校验 Host 必须等于面板 host；路径/Host 不匹配的请求交给回落网站（前置 nginx 需 proxy_set_header Host $host）
 
+# 新增功能（参考 heki，同名配置键可直接沿用）
+listen=                      # 监听 IP；all = 所有网卡（同 listen_ip）
+auto_out_ip=false            # 源进源出：直连出站使用客户端连入的本机 IP（TCP 类协议；多 IP 服务器用）
+mptcp=false                  # TCP 监听开启 Multipath TCP
+ws_heartbeat=0               # WS 主动 Ping 间隔（秒），防 CDN/反代空闲断开，0 关闭
+ss_decrypt_concurrency=0     # SS 经典 AEAD 多用户密钥并发遍历数，0 = 自动（CPU 核数，最多 8）
+invalid_access_enable=false  # 错误密码防爆破：同一 IP 在窗口内认证失败达到次数即封禁（内网/本机 IP 不封）
+invalid_access_count=30      #   失败次数阈值（也接受 vmess_aead_/ss_/anytls_invalid_access_* 键名）
+invalid_access_duration=60   #   统计窗口（秒）
+invalid_access_forbidden_time=600  # 封禁时长（秒）
+user_ip_limit_cidr_prefix_v4=32    # 设备数按网段合并：IPv4 前缀
+user_ip_limit_cidr_prefix_v6=128   # IPv6 前缀，建议 64（手机 IPv6 隐私地址轮换不再算多台设备）
+block_list_url=              # 远程审计规则，下载成功后替代本地 blockList，定时刷新，失败保留上一份
+white_list_url=              # 远程白名单
+routes_url=                  # 远程 routes.toml
+dns_rules_url=               # 远程 dns.yml（同 dns_config_url），现在也会定时刷新
+rules_update_interval=0      # 远程规则刷新间隔（秒），0 = 跟随 check_interval
+submit_traffic_min_traffic=0 # 单用户流量低于该值（KB）时留到下次再上报，0 = 默认 1KB
+traffic_state_dir=           # 上报失败的流量存放目录（重启后继续补报），默认配置文件目录，false 关闭
+hy2_masquerade=              # Hysteria2 伪装网站：https://example.com 反代该站，或 file:/var/www 静态文件
+tcp_timeout=                 # heki 兼容：空闲 TCP 超时（分钟，0 不超时）；同 conn_idle_sec
+udp_timeout=                 # heki 兼容：空闲 UDP 超时（分钟）
+
 # 中转与全局设备限制
 proxy_protocol=false         # 开启后自动解析 PROXY Protocol v1/v2 获取真实客户端 IP
 device_limit_enable=false    # 是否开启在线设备/IP 数量限制 (默认 false 关闭；设为 true 时生效)

@@ -217,7 +217,7 @@ func dialCandidateAddrs(
 					continue
 				}
 				d.LocalAddr = &net.TCPAddr{IP: lip}
-			} else if out.ListenIPv6 != "" {
+			} else if out.ListenIPv6 != "" && !out.SoftBind {
 				// IPv6-only bound route must never leak host default IPv4.
 				lastDialErr = errors.New("outbound route is bound to IPv6 only; refusing unbound IPv4 dial")
 				continue
@@ -230,7 +230,7 @@ func dialCandidateAddrs(
 					continue
 				}
 				d.LocalAddr = &net.TCPAddr{IP: lip}
-			} else if out.ListenIPv4 != "" {
+			} else if out.ListenIPv4 != "" && !out.SoftBind {
 				// IPv4-only bound route must never leak host default IPv6.
 				lastDialErr = errors.New("outbound route is bound to IPv4 only; refusing unbound IPv6 dial")
 				continue
@@ -280,7 +280,7 @@ func dialDirectWithDNSAndRouteDialer(
 ) (net.Conn, error) {
 	hasStrat := out.ListenStrategy != ""
 	strat := dns.ParseStrategy(out.ListenStrategy)
-	if !hasStrat {
+	if !hasStrat && !out.SoftBind {
 		if out.ListenIPv4 != "" && out.ListenIPv6 == "" {
 			strat = dns.StrategyIPv4Only
 			hasStrat = true

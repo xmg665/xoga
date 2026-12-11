@@ -80,6 +80,9 @@ type OutboundNode struct {
 	ListenIPv4     string
 	ListenIPv6     string
 	ListenStrategy string // "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only"
+	// SoftBind binds to ListenIPv4/ListenIPv6 only for targets of the same family and dials
+	// the other family unbound (used by auto_out_ip, where only the inbound IP is known).
+	SoftBind bool
 }
 
 // OutboundTarget represents the resolved routing decision for a connection, including
