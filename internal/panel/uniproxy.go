@@ -105,7 +105,7 @@ func (c *UniProxyClient) endpointWithType(action, nt string) string {
 }
 
 var autoUniProxyProbeTypes = []string{
-	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls", "tuic",
+	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls", "tuic", "naive",
 }
 
 func normalizePanelProtoName(s string) string {
@@ -124,39 +124,41 @@ func normalizePanelProtoName(s string) string {
 		return "anytls"
 	case "tuic", "tuic5", "tuic-v5":
 		return "tuic"
+	case "naive", "naiveproxy":
+		return "naive"
 	default:
 		return ""
 	}
 }
 
 type uniConfigResp struct {
-	Protocol        string          `json:"protocol"`
-	ServerType      string          `json:"server_type"`
-	ListenIP        string          `json:"listen_ip"`
-	ServerPort      int             `json:"server_port"`
-	Network         string          `json:"network"`
-	NetworkSettings json.RawMessage `json:"networkSettings"`
-	NetSettingsAlt  json.RawMessage `json:"network_settings"`
-	Cipher          string          `json:"cipher"`
-	ServerKey       string          `json:"server_key"`
-	TLS             int             `json:"tls"`
-	TLSSettings     json.RawMessage `json:"tls_settings"`
-	TLSSettingsAlt  json.RawMessage `json:"tlsSettings"`
-	Host            string          `json:"host"`
-	ServerName      string          `json:"server_name"`
-	Flow            string          `json:"flow"`
-	Version         int             `json:"version"`
-	UpMbps          int             `json:"up_mbps"`
-	DownMbps        int             `json:"down_mbps"`
-	Obfs            string          `json:"obfs"`
-	ObfsPassword    string          `json:"obfs-password"`
-	ObfsPasswordAlt string          `json:"obfs_password"`
-	PaddingScheme   json.RawMessage `json:"padding_scheme"`
-	Congestion      string          `json:"congestion_control"`
-	ObfsSettings    json.RawMessage `json:"obfs_settings"`
-	Plugin          string          `json:"plugin"`
-	PluginOpts      string          `json:"plugin_opts"`
-	ZeroRTT         any             `json:"zero_rtt_handshake"`
+	Protocol        string            `json:"protocol"`
+	ServerType      string            `json:"server_type"`
+	ListenIP        string            `json:"listen_ip"`
+	ServerPort      int               `json:"server_port"`
+	Network         string            `json:"network"`
+	NetworkSettings json.RawMessage   `json:"networkSettings"`
+	NetSettingsAlt  json.RawMessage   `json:"network_settings"`
+	Cipher          string            `json:"cipher"`
+	ServerKey       string            `json:"server_key"`
+	TLS             int               `json:"tls"`
+	TLSSettings     json.RawMessage   `json:"tls_settings"`
+	TLSSettingsAlt  json.RawMessage   `json:"tlsSettings"`
+	Host            string            `json:"host"`
+	ServerName      string            `json:"server_name"`
+	Flow            string            `json:"flow"`
+	Version         int               `json:"version"`
+	UpMbps          int               `json:"up_mbps"`
+	DownMbps        int               `json:"down_mbps"`
+	Obfs            string            `json:"obfs"`
+	ObfsPassword    string            `json:"obfs-password"`
+	ObfsPasswordAlt string            `json:"obfs_password"`
+	PaddingScheme   json.RawMessage   `json:"padding_scheme"`
+	Congestion      string            `json:"congestion_control"`
+	ObfsSettings    json.RawMessage   `json:"obfs_settings"`
+	Plugin          string            `json:"plugin"`
+	PluginOpts      string            `json:"plugin_opts"`
+	ZeroRTT         any               `json:"zero_rtt_handshake"`
 	CustomOutbounds []json.RawMessage `json:"custom_outbounds"`
 	Routes          []struct {
 		ID          int             `json:"id"`
@@ -307,7 +309,7 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 			spec.TUICZeroRTT = parseAnyInt(raw.ZeroRTT) == 1 || raw.ZeroRTT == true
 		}
 	}
-	if proto == "hysteria2" || proto == "anytls" || proto == "tuic" {
+	if proto == "hysteria2" || proto == "anytls" || proto == "tuic" || (proto == "naive" && !c.cfg.NaiveDisableTLS) {
 		if spec.TLSMode == 0 {
 			spec.TLSMode = 1
 		}

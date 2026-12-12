@@ -117,7 +117,7 @@ func buildUserIndexInternal(proto, cipherName string, users []*stats.UserEntry, 
 	needVLESS := proto == "" || proto == "vless"
 	needVMess := proto == "" || proto == "vmess"
 	needAnyTLS := proto == "" || proto == "anytls"
-	needHy2 := proto == "" || proto == "hysteria2"
+	needHy2 := proto == "" || proto == "hysteria2" || proto == "naive"
 	needSS := ssKeyLen > 0 || proto == "shadowsocks"
 
 	idx := &UserIndex{
@@ -500,7 +500,7 @@ func (s *Server) Start() error {
 	}
 
 	needReality := !s.cfg.ForceCloseSSL && s.spec.TLSMode == 2
-	needTLS := !s.cfg.ForceCloseSSL && !needReality && (s.spec.TLSMode > 0 || s.spec.Protocol == "anytls" || s.cfg.CertFile != "" || s.cfg.CertMode == "http" || s.cfg.CertMode == "self")
+	needTLS := !s.cfg.ForceCloseSSL && !needReality && (s.spec.TLSMode > 0 || s.spec.Protocol == "anytls" || (s.spec.Protocol == "naive" && !s.cfg.NaiveDisableTLS) || s.cfg.CertFile != "" || s.cfg.CertMode == "http" || s.cfg.CertMode == "self")
 
 	if needReality {
 		rln, rerr := transport.BuildRealityListener(ln, transport.RealityOptions{
@@ -675,6 +675,8 @@ func (s *Server) dispatchStream(conn net.Conn) {
 		s.handleVMess(conn)
 	case "anytls":
 		s.handleAnyTLS(conn)
+	case "naive":
+		s.serveNaive(conn)
 	}
 }
 

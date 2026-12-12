@@ -120,6 +120,7 @@ type Config struct {
 	TUICHeartbeatSec      int      // server heartbeat interval (default 10)
 	TUICALPN              []string // TLS ALPN (default h3)
 	GRPCServiceName       string   // local gRPC serviceName override
+	NaiveDisableTLS       bool     // naive_enable_tls=false: plain h2c/HTTP CONNECT behind a TLS-terminating proxy
 
 	// Shadowsocks plugins (heki ss_obfs): shadow_tls | simple_obfs_http | simple_obfs_tls
 	SSObfs              string
@@ -297,9 +298,9 @@ func (c *Config) ApplyKV(key, val string) {
 		if val != "" {
 			c.WebAPIKey = val
 		}
-	case "cert_file":
+	case "cert_file", "naive_cert_file", "tuic_cert_file", "hysteria_cert_file", "anytls_cert_file":
 		c.CertFile = val
-	case "key_file":
+	case "key_file", "naive_key_file", "tuic_key_file", "hysteria_key_file", "anytls_key_file":
 		c.KeyFile = val
 	case "cert_mode":
 		c.CertMode = strings.ToLower(val)
@@ -609,6 +610,8 @@ func (c *Config) ApplyKV(key, val string) {
 		c.SSShadowTLSPassword = strings.TrimSpace(val)
 	case "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake":
 		c.SSShadowTLSServer = strings.TrimSpace(val)
+	case "naive_enable_tls":
+		c.NaiveDisableTLS = !parseBool(val, true)
 	case "tuic_disable_udp":
 		c.TUICDisableUDP = parseBool(val, false)
 	case "tuic_max_idle_time":
@@ -731,7 +734,7 @@ func fallbackSogaRulePath(primary, fallback string) string {
 var knownEnvKeys = []string{
 	"type", "server_type", "node_id", "soga_key", "api",
 	"webapi_url", "webapi_key", "webapi_mukey",
-	"cert_file", "key_file", "cert_mode", "cert_domain", "cert_key_length", "dns_provider", "force_close_ssl",
+	"cert_file", "key_file", "naive_cert_file", "tuic_cert_file", "hysteria_cert_file", "anytls_cert_file", "naive_key_file", "tuic_key_file", "hysteria_key_file", "anytls_key_file", "cert_mode", "cert_domain", "cert_key_length", "dns_provider", "force_close_ssl",
 	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "trust_forwarded_ip", "ws_check_host", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
 	"redis_ip_limit_enable", "redis_enable", "redis_ip_limit_addr", "redis_addr",
 	"redis_ip_limit_password", "redis_password", "redis_ip_limit_db", "redis_db",
@@ -750,7 +753,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "ss_obfs", "ss_plugin", "ss_shadow_tls_version", "shadow_tls_version", "ss_shadow_tls_password", "shadow_tls_password", "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "naive_enable_tls", "ss_obfs", "ss_plugin", "ss_shadow_tls_version", "shadow_tls_version", "ss_shadow_tls_password", "shadow_tls_password", "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
 	"listen", "auto_out_ip", "mptcp", "ws_heartbeat", "ss_decrypt_concurrency",
 	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
 	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",
@@ -820,9 +823,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unsupported panel type %q (supported: v2board, newv2board, xboard, sspanel)", c.Type)
 	}
 	switch c.NormalizedServerType() {
-	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls", "tuic":
+	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls", "tuic", "naive":
 	default:
-		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls, tuic)", c.ServerType)
+		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls, tuic, naive)", c.ServerType)
 	}
 	return nil
 }
@@ -864,6 +867,8 @@ func (c *Config) NormalizedServerType() string {
 		return "anytls"
 	case "tuic", "tuic5", "tuic-v5":
 		return "tuic"
+	case "naive", "naiveproxy":
+		return "naive"
 	default:
 		return ""
 	}
