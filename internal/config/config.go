@@ -114,13 +114,17 @@ type Config struct {
 	AnyTLSPadding      string
 
 	// TUIC v5 local overrides
-	TUICCongestionControl string   // cubic | new_reno | bbr (default bbr)
-	TUICZeroRTT           bool     // allow 0-RTT handshakes
-	TUICAuthTimeoutSec    int      // seconds a connection has to authenticate (default 3)
-	TUICHeartbeatSec      int      // server heartbeat interval (default 10)
-	TUICALPN              []string // TLS ALPN (default h3)
-	GRPCServiceName       string   // local gRPC serviceName override
-	NaiveDisableTLS       bool     // naive_enable_tls=false: plain h2c/HTTP CONNECT behind a TLS-terminating proxy
+	TUICCongestionControl  string   // cubic | new_reno | bbr (default bbr)
+	TUICZeroRTT            bool     // allow 0-RTT handshakes
+	TUICAuthTimeoutSec     int      // seconds a connection has to authenticate (default 3)
+	TUICHeartbeatSec       int      // server heartbeat interval (default 10)
+	TUICALPN               []string // TLS ALPN (default h3)
+	GRPCServiceName        string   // local gRPC serviceName override
+	NaiveDisableTLS        bool     // naive_enable_tls=false: plain h2c/HTTP CONNECT behind a TLS-terminating proxy
+	MieruTransport         string   // TCP (default) | UDP
+	MieruTrafficPattern    string   // base64 TrafficPattern protobuf
+	MieruUserHintMandatory bool
+	MieruTCPIdleSec        int
 
 	// Shadowsocks plugins (heki ss_obfs): shadow_tls | simple_obfs_http | simple_obfs_tls
 	SSObfs              string
@@ -610,6 +614,19 @@ func (c *Config) ApplyKV(key, val string) {
 		c.SSShadowTLSPassword = strings.TrimSpace(val)
 	case "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake":
 		c.SSShadowTLSServer = strings.TrimSpace(val)
+	case "mieru_transport":
+		c.MieruTransport = strings.ToUpper(strings.TrimSpace(val))
+	case "mieru_traffic_pattern":
+		c.MieruTrafficPattern = strings.TrimSpace(val)
+	case "mieru_user_hint_is_mandatory":
+		c.MieruUserHintMandatory = parseBool(val, false)
+	case "mieru_tcp_idle_timeout":
+		c.MieruTCPIdleSec = parseSecs(val)
+		if c.MieruTCPIdleSec > 0 && c.MieruTCPIdleSec < 60 {
+			c.MieruTCPIdleSec = 60
+		}
+	case "mieru_multiplexing", "mieru_handshake_timeout", "mieru_empty_timeout":
+		// accepted for heki config compatibility; client-side or handled by the mux defaults
 	case "naive_enable_tls":
 		c.NaiveDisableTLS = !parseBool(val, true)
 	case "tuic_disable_udp":
@@ -753,7 +770,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "naive_enable_tls", "ss_obfs", "ss_plugin", "ss_shadow_tls_version", "shadow_tls_version", "ss_shadow_tls_password", "shadow_tls_password", "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "naive_enable_tls", "mieru_transport", "mieru_traffic_pattern", "mieru_user_hint_is_mandatory", "mieru_tcp_idle_timeout", "mieru_multiplexing", "mieru_handshake_timeout", "mieru_empty_timeout", "ss_obfs", "ss_plugin", "ss_shadow_tls_version", "shadow_tls_version", "ss_shadow_tls_password", "shadow_tls_password", "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
 	"listen", "auto_out_ip", "mptcp", "ws_heartbeat", "ss_decrypt_concurrency",
 	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
 	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",
@@ -823,9 +840,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unsupported panel type %q (supported: v2board, newv2board, xboard, sspanel)", c.Type)
 	}
 	switch c.NormalizedServerType() {
-	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls", "tuic", "naive":
+	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls", "tuic", "naive", "mieru":
 	default:
-		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls, tuic, naive)", c.ServerType)
+		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls, tuic, naive, mieru)", c.ServerType)
 	}
 	return nil
 }
@@ -869,6 +886,8 @@ func (c *Config) NormalizedServerType() string {
 		return "tuic"
 	case "naive", "naiveproxy":
 		return "naive"
+	case "mieru":
+		return "mieru"
 	default:
 		return ""
 	}

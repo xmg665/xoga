@@ -235,9 +235,42 @@ type packetCloser struct{ c N.PacketConn }
 
 func (p packetCloser) Close() error { return p.c.Close() }
 
-// relayTUICUDP relays one TUIC UDP association: packets from the client
-// go out through route-selected sockets, replies come back to the client.
+// udpClientSide is the client half of a UDP association (TUIC, Mieru, ...).
+type udpClientSide interface {
+	// readPacket returns one datagram from the client and its target.
+	readPacket(buf []byte) (n int, host string, port uint16, err error)
+	// writePacket sends a reply datagram from src back to the client.
+	writePacket(data []byte, src *net.UDPAddr) error
+	SetReadDeadline(t time.Time) error
+	Close() error
+}
+
+type tuicUDPSide struct{ c N.PacketConn }
+
+func (t tuicUDPSide) readPacket(b []byte) (int, string, uint16, error) {
+	in := buf.With(b)
+	dest, err := t.c.ReadPacket(in)
+	if err != nil {
+		return 0, "", 0, err
+	}
+	return copy(b, in.Bytes()), dest.AddrString(), dest.Port, nil
+}
+
+func (t tuicUDPSide) writePacket(data []byte, src *net.UDPAddr) error {
+	out := buf.NewSize(len(data))
+	_, _ = out.Write(data)
+	return t.c.WritePacket(out, M.SocksaddrFromNet(src).Unwrap())
+}
+func (t tuicUDPSide) SetReadDeadline(d time.Time) error { return t.c.SetReadDeadline(d) }
+func (t tuicUDPSide) Close() error                      { return t.c.Close() }
+
 func (s *Server) relayTUICUDP(conn N.PacketConn, user *stats.UserEntry) {
+	s.relayUDPSession(tuicUDPSide{conn}, user)
+}
+
+// relayUDPSession relays one UDP association: packets from the client go out
+// through route-selected sockets, replies come back to the client.
+func (s *Server) relayUDPSession(conn udpClientSide, user *stats.UserEntry) {
 	idleDur := s.udpIdleDur(10*time.Second, 60*time.Second)
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
@@ -271,8 +304,7 @@ func (s *Server) relayTUICUDP(conn N.PacketConn, user *stats.UserEntry) {
 				_ = pc.SetReadDeadline(time.Now().Add(nextWait))
 				n, raddr, rerr := pc.ReadFrom(b)
 				if rerr != nil {
-					var ne net.Error
-					if errors.As(rerr, &ne) && ne.Timeout() {
+					if isTimeout(rerr) {
 						if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
 							nextWait = rem
 							continue
@@ -281,15 +313,17 @@ func (s *Server) relayTUICUDP(conn N.PacketConn, user *stats.UserEntry) {
 					return
 				}
 				nextWait = idleDur
+				ua, ok := raddr.(*net.UDPAddr)
+				if !ok {
+					continue
+				}
 				lastActive.Store(time.Now().UnixNano())
 				if ul := user.EffectiveLimiter(); ul != nil {
 					ul.Wait(n)
 				}
 				s.tracker.NodeLimiter.Wait(n)
 				user.AddDownload(int64(n))
-				out := buf.NewSize(n)
-				_, _ = out.Write(b[:n])
-				if werr := conn.WritePacket(out, M.SocksaddrFromNet(raddr).Unwrap()); werr != nil {
+				if werr := conn.writePacket(b[:n], ua); werr != nil {
 					return
 				}
 			}
@@ -331,15 +365,15 @@ func (s *Server) relayTUICUDP(conn N.PacketConn, user *stats.UserEntry) {
 		return newPC, nil
 	}
 
-	in := buf.NewPacket()
-	defer in.Release()
+	bp := bufpool.Get(bufpool.MaxUDPSize)
+	in := *bp
+	defer bufpool.Put(bp)
 	for {
 		if user.IsDisabled() {
 			break
 		}
-		in.Reset()
 		_ = conn.SetReadDeadline(time.Now().Add(idleDur))
-		dest, err := conn.ReadPacket(in)
+		n, host, port, err := conn.readPacket(in)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
 				if _, ok := remainingIdleWait(&lastActive, idleDur); ok {
@@ -349,8 +383,6 @@ func (s *Server) relayTUICUDP(conn N.PacketConn, user *stats.UserEntry) {
 			break
 		}
 		lastActive.Store(time.Now().UnixNano())
-		n := in.Len()
-		host, port := dest.AddrString(), dest.Port
 		aclEng := s.aclEng.Load()
 		if aclEng.IsPortForbidden(port) {
 			continue
@@ -375,7 +407,7 @@ func (s *Server) relayTUICUDP(conn N.PacketConn, user *stats.UserEntry) {
 		}
 		s.tracker.NodeLimiter.Wait(n)
 		user.AddUpload(int64(n))
-		_, _ = pc.WriteTo(in.Bytes(), dstAddr)
+		_, _ = pc.WriteTo(in[:n], dstAddr)
 	}
 
 	sockMu.Lock()

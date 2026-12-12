@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	mieruproto "github.com/enfein/mieru/v3/pkg/protocol"
+
 	"github.com/apernet/quic-go"
 	shadowtls "github.com/sagernet/sing-shadowtls"
 
@@ -117,7 +119,7 @@ func buildUserIndexInternal(proto, cipherName string, users []*stats.UserEntry, 
 	needVLESS := proto == "" || proto == "vless"
 	needVMess := proto == "" || proto == "vmess"
 	needAnyTLS := proto == "" || proto == "anytls"
-	needHy2 := proto == "" || proto == "hysteria2" || proto == "naive"
+	needHy2 := proto == "" || proto == "hysteria2" || proto == "naive" || proto == "mieru"
 	needSS := ssKeyLen > 0 || proto == "shadowsocks"
 
 	idx := &UserIndex{
@@ -314,13 +316,15 @@ type Server struct {
 	userIdx atomic.Pointer[UserIndex]
 	aclEng  atomic.Pointer[acl.Engine]
 
-	tcpLn        net.Listener
-	udpConn      net.PacketConn
-	tlsProv      *transport.TLSProvider
-	hy2Transport *quic.Transport
-	tuic         *tuicState
-	shadowTLS    *shadowtls.Service
-	hy2Listener  *quic.Listener
+	tcpLn         net.Listener
+	udpConn       net.PacketConn
+	tlsProv       *transport.TLSProvider
+	hy2Transport  *quic.Transport
+	tuic          *tuicState
+	shadowTLS     *shadowtls.Service
+	mieru         *mieruproto.Mux
+	mieruUsersSum atomic.Uint64
+	hy2Listener   *quic.Listener
 
 	closed      atomic.Bool
 	wg          sync.WaitGroup
@@ -452,6 +456,7 @@ func (s *Server) UpdateUsers(idx *UserIndex) {
 	s.hotRing.Reset()
 	s.legacy.sync(idx)
 	s.syncTUICUsers(idx)
+	s.syncMieruUsers(idx)
 }
 
 func (s *Server) UpdateACL(eng *acl.Engine) {
@@ -480,6 +485,9 @@ func (s *Server) Start() error {
 	}
 	if s.spec.Protocol == "tuic" {
 		return s.startTUIC(addr)
+	}
+	if s.spec.Protocol == "mieru" {
+		return s.startMieru(listenIP, port)
 	}
 
 	if err := s.initSSPlugin(); err != nil {
@@ -557,6 +565,11 @@ func (s *Server) Close() {
 	}
 	s.legacy.close()
 	s.closeTUIC()
+	if s.mieru != nil {
+		// Mux.Close frees the sockets at once but then waits for its
+		// maintenance ticker (up to ~10s); don't hold node shutdown for that.
+		go func(m *mieruproto.Mux) { _ = m.Close() }(s.mieru)
+	}
 	if s.hy2Listener != nil {
 		_ = s.hy2Listener.Close()
 	}

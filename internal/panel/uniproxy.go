@@ -105,7 +105,7 @@ func (c *UniProxyClient) endpointWithType(action, nt string) string {
 }
 
 var autoUniProxyProbeTypes = []string{
-	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls", "tuic", "naive",
+	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls", "tuic", "naive", "mieru",
 }
 
 func normalizePanelProtoName(s string) string {
@@ -126,6 +126,8 @@ func normalizePanelProtoName(s string) string {
 		return "tuic"
 	case "naive", "naiveproxy":
 		return "naive"
+	case "mieru":
+		return "mieru"
 	default:
 		return ""
 	}
@@ -155,6 +157,9 @@ type uniConfigResp struct {
 	ObfsPasswordAlt string            `json:"obfs_password"`
 	PaddingScheme   json.RawMessage   `json:"padding_scheme"`
 	Congestion      string            `json:"congestion_control"`
+	Transport       string            `json:"transport"`
+	TrafficPattern  string            `json:"traffic_pattern"`
+	PortRange       string            `json:"port_range"`
 	ObfsSettings    json.RawMessage   `json:"obfs_settings"`
 	Plugin          string            `json:"plugin"`
 	PluginOpts      string            `json:"plugin_opts"`
@@ -301,6 +306,11 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	}
 	if proto == "shadowsocks" {
 		applySSPlugin(spec, raw.Obfs, raw.ObfsSettings, raw.Plugin, raw.PluginOpts)
+	}
+	if proto == "mieru" {
+		spec.MieruTransport = strings.ToUpper(strings.TrimSpace(raw.Transport))
+		spec.MieruTrafficPattern = strings.TrimSpace(raw.TrafficPattern)
+		spec.MieruPortRange = strings.TrimSpace(raw.PortRange)
 	}
 	if proto == "tuic" {
 		spec.TUICCongestionControl = strings.ToLower(strings.TrimSpace(raw.Congestion))
