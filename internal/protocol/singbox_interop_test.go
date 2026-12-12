@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/xmg665/xoga/internal/config"
 	"github.com/xmg665/xoga/internal/panel"
 	"github.com/xmg665/xoga/internal/stats"
+	"github.com/xmg665/xoga/internal/transport"
 )
 
 const (
@@ -51,6 +53,7 @@ type interopCase struct {
 	https    bool // fetch over HTTPS (exercises Vision direct copy)
 	udp      bool
 	udpOrder bool // also check that a burst of datagrams keeps its order
+	cfgFn    func(*config.Config)
 }
 
 func TestSingBoxInterop(t *testing.T) {
@@ -145,6 +148,22 @@ func TestSingBoxInterop(t *testing.T) {
 			outbound: map[string]any{"type": "anytls", "password": interopPass, "tls": insecureTLS}, udp: true},
 	}
 
+	echCfg, echKeys, err := transport.GenerateECHKeyPair("cover.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echTLS := map[string]any{"enabled": true, "server_name": "localhost", "insecure": true,
+		"ech": map[string]any{"enabled": true, "config": strings.Split(strings.TrimSpace(echCfg), "\n")}}
+	setECH := func(c *config.Config) { c.ECHServerKeys = echKeys }
+	cases = append(cases,
+		interopCase{name: "anytls-ech", spec: panel.NodeSpec{Protocol: "anytls", Network: "tcp", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "anytls", "password": interopPass, "tls": echTLS}, udp: true, cfgFn: setECH},
+		interopCase{name: "trojan-ech", spec: panel.NodeSpec{Protocol: "trojan", Network: "tcp", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "trojan", "password": interopPass, "tls": echTLS}, cfgFn: setECH},
+		interopCase{name: "hysteria2-ech", spec: panel.NodeSpec{Protocol: "hysteria2", Network: "quic", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "hysteria2", "password": interopPass, "tls": echTLS}, udp: true, cfgFn: setECH},
+	)
+
 	// REALITY must work with every common uTLS fingerprint (chrome failed before session
 	// tickets were disabled). The "ios" and "edge" fingerprints are left out on purpose:
 	// they offer no X25519MLKEM768 key share and xtls/reality (like Xray) rejects such
@@ -177,6 +196,9 @@ func runInteropCase(t *testing.T, bin string, tc interopCase, httpURL, httpsURL 
 	cfg.ListenPort = srvPort
 	if tc.selfCert {
 		cfg.CertMode = "self"
+	}
+	if tc.cfgFn != nil {
+		tc.cfgFn(cfg)
 	}
 	tr := stats.NewTracker(cfg)
 	users, _, _, _ := tr.ReconcileUsers([]stats.SyncUserSpec{{ID: 1, UUIDOrPass: tc.cred, RemainBytes: -1}})

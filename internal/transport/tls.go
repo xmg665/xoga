@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -203,6 +204,23 @@ func BuildTLSConfig(cfg *config.Config, serverName string) (*TLSProvider, error)
 }
 
 func BuildTLSConfigWithALPN(cfg *config.Config, serverName string, nextProtos []string) (*TLSProvider, error) {
+	p, err := buildTLSConfigWithALPN(cfg, serverName, nextProtos)
+	if err != nil || cfg.ECHServerKeys == "" {
+		return p, err
+	}
+	keys, err := LoadECHKeys(cfg.ECHServerKeys)
+	if err != nil {
+		p.Close()
+		return nil, fmt.Errorf("ech_server_keys: %w", err)
+	}
+	p.tlsConfig.EncryptedClientHelloKeys = keys
+	if p.tlsConfig.MinVersion < tls.VersionTLS13 {
+		p.tlsConfig.MinVersion = tls.VersionTLS13 // ECH is TLS 1.3 only
+	}
+	return p, nil
+}
+
+func buildTLSConfigWithALPN(cfg *config.Config, serverName string, nextProtos []string) (*TLSProvider, error) {
 	if len(nextProtos) == 0 {
 		nextProtos = []string{"h2", "http/1.1"}
 	}

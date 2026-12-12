@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/xmg665/xoga/internal/config"
+	"github.com/xmg665/xoga/internal/transport"
 	"github.com/xmg665/xoga/internal/version"
 )
 
@@ -175,6 +176,20 @@ func RunCommand(args []string) int {
 		return 0
 	case "help", "-h", "--help":
 		PrintUsage()
+		return 0
+	case "ech-keygen":
+		name := firstArg(rest)
+		if name == "" {
+			fmt.Fprintln(os.Stderr, "用法: xoga ech-keygen <公开域名>  (服务端 ECH KEYS 写入 ech_server_keys，ECH CONFIGS 给客户端)")
+			return 1
+		}
+		cfgPem, keyPem, err := transport.GenerateECHKeyPair(name)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fmt.Print(cfgPem)
+		fmt.Print(keyPem)
 		return 0
 	case "list", "ls":
 		PrintInstanceList()

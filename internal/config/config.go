@@ -109,6 +109,7 @@ type Config struct {
 	Hy2Congestion      string // "bbr" (default) or "reno": used when the client declares no bandwidth
 	Hy2DownMbps        int
 	Hy2IgnoreClientBW  bool
+	ECHServerKeys      string // "ECH KEYS" PEM (or file path) enabling server-side Encrypted Client Hello on TLS inbounds
 	Hy2Masquerade      string // https://site to reverse-proxy, or file:/dir, for non-Hysteria HTTP/3 requests
 	AnyTLSPadding      string
 	DefaultDNS         []string
@@ -504,6 +505,8 @@ func (c *Config) ApplyKV(key, val string) {
 		c.Hy2UpMbps, _ = strconv.Atoi(strings.TrimSpace(val))
 	case "hy2_down_mbps", "down_mbps", "hysteria_down_mbps":
 		c.Hy2DownMbps, _ = strconv.Atoi(strings.TrimSpace(val))
+	case "ech_server_keys", "ech_keys", "anytls_ech_server_keys", "hysteria_ech_server_keys", "tuic_ech_server_keys":
+		c.ECHServerKeys = strings.TrimSpace(val)
 	case "hy2_masquerade", "hysteria_masquerade":
 		c.Hy2Masquerade = strings.TrimSpace(val)
 	case "hy2_congestion", "congestion":
@@ -696,7 +699,7 @@ var knownEnvKeys = []string{
 	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
 	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",
 	"rules_update_interval", "submit_traffic_min_traffic", "traffic_state_dir", "tcp_timeout", "udp_timeout",
-	"force_vmess_aead", "dns_rules_url", "dns_rules_file", "hy2_masquerade", "hysteria_masquerade",
+	"force_vmess_aead", "dns_rules_url", "dns_rules_file", "hy2_masquerade", "hysteria_masquerade", "ech_server_keys",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
