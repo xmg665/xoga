@@ -323,6 +323,7 @@ type Server struct {
 	tuic          *tuicState
 	shadowTLS     *shadowtls.Service
 	mieru         *mieruproto.Mux
+	xhttp         xhttpState
 	mieruUsersSum atomic.Uint64
 	hy2Listener   *quic.Listener
 
@@ -565,6 +566,7 @@ func (s *Server) Close() {
 	}
 	s.legacy.close()
 	s.closeTUIC()
+	s.closeXHTTP()
 	if s.mieru != nil {
 		// Mux.Close frees the sockets at once but then waits for its
 		// maintenance ticker (up to ~10s); don't hold node shutdown for that.
@@ -628,6 +630,10 @@ func (s *Server) handleConn(conn net.Conn) {
 	relay.TuneTCP(conn)
 	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
 
+	if s.spec.Network == "xhttp" {
+		s.serveXHTTPConn(conn)
+		return
+	}
 	if s.spec.Network == "ws" || s.spec.Network == "httpupgrade" {
 		// Never conflate L4 ProxyProtocol with L7 HTTP forwarded headers: L4 relays pass
 		// real client IP via PROXY header and do not strip client-spoofed CF-Connecting-IP/XFF.

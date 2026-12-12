@@ -41,6 +41,7 @@
 - **传输与中转特性**：
   - 原生 TCP / TLS 1.2 & 1.3（支持手动证书热重载、内置 Let's Encrypt `cert_mode=http` 自动签发、内存自签 ECDSA P-256 证书、`force_close_ssl=true` 反代落盘）
   - HTTPUpgrade（`network=httpupgrade`，握手后裸流，CDN 友好）与 gRPC（`network=grpc`，gun 协议 `Tun` / `TunMulti`，TLS 或 h2c 明文，`serviceName` 从面板读取）
+  - XHTTP / SplitHTTP（`network=xhttp`，兼容 Xray 默认格式：`stream-one`、`stream-up`、`packet-up` 三种模式，面板 `mode` 可限定；TLS h2、明文 h2c、HTTP/1.1 都能用，适合套 CDN）
   - TLS 入站支持服务端 **ECH**：`xoga ech-keygen <公开域名>` 生成密钥，`ech_server_keys=` 填 ECH KEYS（文件路径或 PEM 文本），ECH CONFIGS 发给客户端
   - WebSocket（RFC 6455 零依赖升级、支持 `?ed=2048` `Sec-WebSocket-Protocol` Early Data、自动透传 `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For` 真实客户端 IP）
   - HAProxy **PROXY Protocol v1 & v2**（`proxy_protocol=true` 中转真实 IP 识别）
