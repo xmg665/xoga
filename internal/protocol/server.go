@@ -317,6 +317,7 @@ type Server struct {
 	udpConn      net.PacketConn
 	tlsProv      *transport.TLSProvider
 	hy2Transport *quic.Transport
+	tuic         *tuicState
 	hy2Listener  *quic.Listener
 
 	closed      atomic.Bool
@@ -448,6 +449,7 @@ func (s *Server) UpdateUsers(idx *UserIndex) {
 	s.userIdx.Store(idx)
 	s.hotRing.Reset()
 	s.legacy.sync(idx)
+	s.syncTUICUsers(idx)
 }
 
 func (s *Server) UpdateACL(eng *acl.Engine) {
@@ -473,6 +475,9 @@ func (s *Server) Start() error {
 
 	if s.spec.Protocol == "hysteria2" {
 		return s.startHysteria2(addr)
+	}
+	if s.spec.Protocol == "tuic" {
+		return s.startTUIC(addr)
 	}
 
 	rawLn, err := listenTCP(context.Background(), addr, s.cfg.MPTCP)
@@ -545,6 +550,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.legacy.close()
+	s.closeTUIC()
 	if s.hy2Listener != nil {
 		_ = s.hy2Listener.Close()
 	}

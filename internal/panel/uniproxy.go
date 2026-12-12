@@ -105,7 +105,7 @@ func (c *UniProxyClient) endpointWithType(action, nt string) string {
 }
 
 var autoUniProxyProbeTypes = []string{
-	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls",
+	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls", "tuic",
 }
 
 func normalizePanelProtoName(s string) string {
@@ -122,6 +122,8 @@ func normalizePanelProtoName(s string) string {
 		return "hysteria2"
 	case "anytls":
 		return "anytls"
+	case "tuic", "tuic5", "tuic-v5":
+		return "tuic"
 	default:
 		return ""
 	}
@@ -150,6 +152,8 @@ type uniConfigResp struct {
 	ObfsPassword    string          `json:"obfs-password"`
 	ObfsPasswordAlt string          `json:"obfs_password"`
 	PaddingScheme   json.RawMessage `json:"padding_scheme"`
+	Congestion      string          `json:"congestion_control"`
+	ZeroRTT         any             `json:"zero_rtt_handshake"`
 	Routes          []struct {
 		ID          int             `json:"id"`
 		Match       json.RawMessage `json:"match"`
@@ -289,7 +293,11 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 		spec.Hy2ObfsPassword = strings.TrimSpace(raw.Obfs)
 		spec.Hy2Obfs = "salamander"
 	}
-	if proto == "hysteria2" || proto == "anytls" {
+	if proto == "tuic" {
+		spec.TUICCongestionControl = strings.ToLower(strings.TrimSpace(raw.Congestion))
+		spec.TUICZeroRTT = parseAnyInt(raw.ZeroRTT) == 1 || raw.ZeroRTT == true
+	}
+	if proto == "hysteria2" || proto == "anytls" || proto == "tuic" {
 		if spec.TLSMode == 0 {
 			spec.TLSMode = 1
 		}

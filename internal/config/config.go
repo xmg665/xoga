@@ -112,13 +112,21 @@ type Config struct {
 	ECHServerKeys      string // "ECH KEYS" PEM (or file path) enabling server-side Encrypted Client Hello on TLS inbounds
 	Hy2Masquerade      string // https://site to reverse-proxy, or file:/dir, for non-Hysteria HTTP/3 requests
 	AnyTLSPadding      string
-	DefaultDNS         []string
-	DNSStrategy        string // ipv4_first, ipv6_first, ipv4_only, ipv6_only
-	DNSCacheTime       int    // minutes (soga `dns_cache_time=10`)
-	DNSConfigURL       string // optional remote URL to fetch dns.yml
-	DomainSniff        bool   // rewrite target IP with sniffed SNI/Host (Soga/Xray destOverride: ["http","tls"], routeOnly=false)
-	ForceDomainSniff   bool   // always rewrite target IP with sniffed SNI/Host
-	LogLevel           string
+
+	// TUIC v5 local overrides
+	TUICCongestionControl string   // cubic | new_reno | bbr (default bbr)
+	TUICZeroRTT           bool     // allow 0-RTT handshakes
+	TUICAuthTimeoutSec    int      // seconds a connection has to authenticate (default 3)
+	TUICHeartbeatSec      int      // server heartbeat interval (default 10)
+	TUICALPN              []string // TLS ALPN (default h3)
+	TUICUsePasswd         bool     // authenticate with the panel password instead of the UUID
+	DefaultDNS            []string
+	DNSStrategy           string // ipv4_first, ipv6_first, ipv4_only, ipv6_only
+	DNSCacheTime          int    // minutes (soga `dns_cache_time=10`)
+	DNSConfigURL          string // optional remote URL to fetch dns.yml
+	DomainSniff           bool   // rewrite target IP with sniffed SNI/Host (Soga/Xray destOverride: ["http","tls"], routeOnly=false)
+	ForceDomainSniff      bool   // always rewrite target IP with sniffed SNI/Host
+	LogLevel              string
 
 	// Rule file paths
 	BlockListPath string
@@ -574,6 +582,27 @@ func (c *Config) ApplyKV(key, val string) {
 		c.FallbackRules = ParseFallbackRules(val)
 	case "fallback_addr", "fallback":
 		c.FallbackAddr = strings.TrimSpace(val)
+	case "tuic_congestion_control", "congestion_control":
+		c.TUICCongestionControl = strings.ToLower(strings.TrimSpace(val))
+	case "tuic_zero_rtt_handshake", "zero_rtt_handshake":
+		c.TUICZeroRTT = parseBool(val, false)
+	case "tuic_auth_timeout":
+		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(val), "s")); err == nil && n > 0 {
+			c.TUICAuthTimeoutSec = n
+		}
+	case "tuic_heartbeat":
+		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(val), "s")); err == nil && n > 0 {
+			c.TUICHeartbeatSec = n
+		}
+	case "tuic_alpn":
+		c.TUICALPN = nil
+		for _, a := range strings.Split(val, ",") {
+			if a = strings.TrimSpace(a); a != "" {
+				c.TUICALPN = append(c.TUICALPN, a)
+			}
+		}
+	case "tuic_use_password":
+		c.TUICUsePasswd = parseBool(val, false)
 	case "pprof_addr":
 		c.PprofAddr = strings.TrimSpace(val)
 	case "force_proxy_protocol":
@@ -694,7 +723,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr", "fallback_rules",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "fallback_addr", "fallback_rules",
 	"listen", "auto_out_ip", "mptcp", "ws_heartbeat", "ss_decrypt_concurrency",
 	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
 	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",
@@ -764,9 +793,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unsupported panel type %q (supported: v2board, newv2board, xboard, sspanel)", c.Type)
 	}
 	switch c.NormalizedServerType() {
-	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls":
+	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls", "tuic":
 	default:
-		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls)", c.ServerType)
+		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls, tuic)", c.ServerType)
 	}
 	return nil
 }
@@ -806,6 +835,8 @@ func (c *Config) NormalizedServerType() string {
 		return "hysteria2"
 	case "anytls":
 		return "anytls"
+	case "tuic", "tuic5", "tuic-v5":
+		return "tuic"
 	default:
 		return ""
 	}

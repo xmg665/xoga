@@ -172,6 +172,12 @@ func TestSingBoxInterop(t *testing.T) {
 			outbound: map[string]any{"type": "trojan", "password": interopPass, "tls": echTLS}, cfgFn: setECH},
 		interopCase{name: "hysteria2-ech", spec: panel.NodeSpec{Protocol: "hysteria2", Network: "quic", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
 			outbound: map[string]any{"type": "hysteria2", "password": interopPass, "tls": echTLS}, udp: true, cfgFn: setECH},
+		interopCase{name: "tuic-bbr", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "tuic", "uuid": interopUUID, "password": interopUUID, "congestion_control": "bbr", "tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true, "alpn": []string{"h3"}}}, udp: true},
+		interopCase{name: "tuic-cubic-quic-udp", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost", TUICCongestionControl: "cubic"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "tuic", "uuid": interopUUID, "password": interopUUID, "udp_relay_mode": "quic", "tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true, "alpn": []string{"h3"}}}, udp: true},
+		interopCase{name: "tuic-ech", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "tuic", "uuid": interopUUID, "password": interopUUID, "tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true, "alpn": []string{"h3"}, "ech": echTLS["ech"]}}, udp: true, cfgFn: setECH},
 	)
 
 	// REALITY must work with every common uTLS fingerprint (chrome failed before session
@@ -196,7 +202,7 @@ func TestSingBoxInterop(t *testing.T) {
 
 func runInteropCase(t *testing.T, bin string, tc interopCase, httpURL, httpsURL string, body []byte, udpEchoPort uint16) {
 	network := "tcp"
-	if tc.spec.Protocol == "hysteria2" {
+	if tc.spec.Protocol == "hysteria2" || tc.spec.Protocol == "tuic" {
 		network = "udp"
 	}
 	srvPort := freeLocalPort(t, network)

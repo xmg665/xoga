@@ -51,6 +51,9 @@ type NodeSpec struct {
 	Hy2ObfsPassword   string
 	Hy2IgnoreClientBW bool
 
+	TUICCongestionControl string
+	TUICZeroRTT           bool
+
 	// AnyTLS parameters (`anytls`)
 	AnyTLSPaddingScheme string
 }
