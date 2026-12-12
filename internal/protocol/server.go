@@ -524,7 +524,7 @@ func (s *Server) Start() error {
 	go s.acceptLoop()
 
 	// Start native UDP listener for Shadowsocks (classic AEAD and 2022) over raw network
-	if s.spec.Protocol == "shadowsocks" && s.spec.Network != "ws" && !needTLS && !needReality {
+	if s.spec.Protocol == "shadowsocks" && (s.spec.Network == "" || s.spec.Network == "tcp") && !needTLS && !needReality {
 		udpConn, err := net.ListenPacket("udp", addr)
 		if err != nil {
 			logger.Warnf("Shadowsocks UDP listen %s failed (TCP still active): %v", addr, err)
@@ -603,7 +603,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	relay.TuneTCP(conn)
 	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
 
-	if s.spec.Network == "ws" {
+	if s.spec.Network == "ws" || s.spec.Network == "httpupgrade" {
 		// Never conflate L4 ProxyProtocol with L7 HTTP forwarded headers: L4 relays pass
 		// real client IP via PROXY header and do not strip client-spoofed CF-Connecting-IP/XFF.
 		// Trust forwarded headers only when trust_forwarded_ip=true, peer is loopback/private,
@@ -615,6 +615,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			HeaderMode:        s.forwardedIPHeader,
 			CaptureRejects:    s.cfg.FallbackAddr != "" || len(s.cfg.FallbackRules) > 0,
 			Heartbeat:         time.Duration(s.cfg.WSHeartbeat) * time.Second,
+			Raw:               s.spec.Network == "httpupgrade",
+		}
+		if opts.Raw {
+			opts.Heartbeat = 0
 		}
 		if s.cfg.WSCheckHost && strings.TrimSpace(s.spec.WSHost) != "" {
 			opts.ExpectedHosts = strings.Split(s.spec.WSHost, ",")
@@ -631,6 +635,15 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 		conn = wsConn
 	}
+	if s.spec.Network == "grpc" {
+		s.serveGRPC(conn)
+		return
+	}
+	s.dispatchStream(conn)
+}
+
+// dispatchStream runs the node's protocol handler on an accepted (and transport-unwrapped) stream.
+func (s *Server) dispatchStream(conn net.Conn) {
 	if s.isBanned(conn) {
 		drainProbe(conn)
 		return

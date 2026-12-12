@@ -303,6 +303,7 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	if spec.ListenIP == "" {
 		spec.ListenIP = "0.0.0.0"
 	}
+	spec.Network = NormalizeNetwork(spec.Network)
 	if spec.Network == "" {
 		if proto == "hysteria2" {
 			spec.Network = "quic"
@@ -332,12 +333,20 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	}
 	if len(nsBytes) > 2 {
 		var ns struct {
-			Path    string            `json:"path"`
-			Headers map[string]string `json:"headers"`
-			Host    string            `json:"host"`
+			Path         string            `json:"path"`
+			Headers      map[string]string `json:"headers"`
+			Host         string            `json:"host"`
+			ServiceName  string            `json:"serviceName"`
+			ServiceName2 string            `json:"service_name"`
+			Mode         string            `json:"mode"`
 		}
 		if json.Unmarshal(nsBytes, &ns) == nil {
 			spec.WSPath = ns.Path
+			spec.GRPCServiceName = ns.ServiceName
+			if spec.GRPCServiceName == "" {
+				spec.GRPCServiceName = ns.ServiceName2
+			}
+			spec.XHTTPMode = strings.ToLower(ns.Mode)
 			if ns.Host != "" {
 				spec.WSHost = ns.Host
 			} else if h, ok := ns.Headers["Host"]; ok {

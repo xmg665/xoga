@@ -156,6 +156,16 @@ func TestSingBoxInterop(t *testing.T) {
 		"ech": map[string]any{"enabled": true, "config": strings.Split(strings.TrimSpace(echCfg), "\n")}}
 	setECH := func(c *config.Config) { c.ECHServerKeys = echKeys }
 	cases = append(cases,
+		interopCase{name: "vless-httpupgrade", spec: panel.NodeSpec{Protocol: "vless", Network: "httpupgrade", WSPath: "/hu"}, cred: interopUUID,
+			outbound: map[string]any{"type": "vless", "uuid": interopUUID, "transport": map[string]any{"type": "httpupgrade", "path": "/hu"}}, udp: true},
+		interopCase{name: "vmess-httpupgrade-tls", spec: panel.NodeSpec{Protocol: "vmess", Network: "httpupgrade", WSPath: "/hu", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "vmess", "uuid": interopUUID, "tls": insecureTLS, "transport": map[string]any{"type": "httpupgrade", "path": "/hu"}}, udp: true},
+		interopCase{name: "vless-grpc-tls", spec: panel.NodeSpec{Protocol: "vless", Network: "grpc", GRPCServiceName: "gs", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "vless", "uuid": interopUUID, "tls": insecureTLS, "transport": map[string]any{"type": "grpc", "service_name": "gs"}}, udp: true},
+		interopCase{name: "trojan-grpc-tls", spec: panel.NodeSpec{Protocol: "trojan", Network: "grpc", GRPCServiceName: "tg", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "trojan", "password": interopPass, "tls": insecureTLS, "transport": map[string]any{"type": "grpc", "service_name": "tg"}}, udp: true},
+		interopCase{name: "vmess-grpc-h2c", spec: panel.NodeSpec{Protocol: "vmess", Network: "grpc", GRPCServiceName: "vg"}, cred: interopUUID,
+			outbound: map[string]any{"type": "vmess", "uuid": interopUUID, "transport": map[string]any{"type": "grpc", "service_name": "vg"}}, udp: true},
 		interopCase{name: "anytls-ech", spec: panel.NodeSpec{Protocol: "anytls", Network: "tcp", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
 			outbound: map[string]any{"type": "anytls", "password": interopPass, "tls": echTLS}, udp: true, cfgFn: setECH},
 		interopCase{name: "trojan-ech", spec: panel.NodeSpec{Protocol: "trojan", Network: "tcp", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,

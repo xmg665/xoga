@@ -447,6 +447,9 @@ type WSAcceptOptions struct {
 	TrustAllForwarded bool
 	TrustedCIDRs      []netip.Prefix
 	HeaderMode        ForwardedIPHeaderMode
+	// Raw selects the HTTPUpgrade transport (V2Ray/Xray/sing-box "httpupgrade"): the same
+	// HTTP/1.1 Upgrade handshake, after which the stream is raw bytes without WebSocket framing.
+	Raw bool
 	// Heartbeat, when > 0, sends a WebSocket Ping after this much write inactivity.
 	Heartbeat time.Duration
 	// CaptureRejects returns a *WSRejectError carrying the request bytes read so far instead
@@ -594,7 +597,7 @@ func AcceptWebSocketWithOptions(c net.Conn, o WSAcceptOptions) (net.Conn, error)
 	if len(o.ExpectedHosts) > 0 && !hostMatches(hostHdr, o.ExpectedHosts) {
 		return reject("host mismatch", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	}
-	if wsKey == "" {
+	if wsKey == "" && !o.Raw {
 		return reject("missing Sec-WebSocket-Key", "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
 	}
 
@@ -615,16 +618,20 @@ func AcceptWebSocketWithOptions(c net.Conn, o WSAcceptOptions) (net.Conn, error)
 		}
 	}
 
-	h := sha1.New()
-	h.Write([]byte(wsKey))
-	h.Write([]byte(wsGUID))
-	accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
-
 	var resp strings.Builder
 	resp.Grow(192)
-	resp.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-	resp.WriteString(accept)
-	resp.WriteString("\r\n")
+	if o.Raw {
+		resp.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n")
+		echoedProto = ""
+	} else {
+		h := sha1.New()
+		h.Write([]byte(wsKey))
+		h.Write([]byte(wsGUID))
+		accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+		resp.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+		resp.WriteString(accept)
+		resp.WriteString("\r\n")
+	}
 	if echoedProto != "" {
 		resp.WriteString("Sec-WebSocket-Protocol: ")
 		resp.WriteString(echoedProto)
@@ -655,6 +662,17 @@ func AcceptWebSocketWithOptions(c net.Conn, o WSAcceptOptions) (net.Conn, error)
 		}
 	}
 
+	if o.Raw {
+		// Keep any bytes the client sent right after the request (pipelined first payload).
+		var pre []byte
+		if n := br.Buffered(); n > 0 {
+			b, _ := br.Peek(n)
+			pre = append([]byte(nil), b...)
+		}
+		br.Reset(nil)
+		wsReaderPool.Put(br)
+		return &upgradedConn{Conn: c, pending: pre, remoteAddr: remoteAddr}, nil
+	}
 	wc := &wsConn{
 		Conn:       c,
 		rawWriter:  unwrapRawWriter(c),
@@ -1094,3 +1112,28 @@ func (w *wsConn) writeControlFrame(opcode byte, payload []byte) error {
 	_, err := bufs.WriteTo(w.rawWriter)
 	return err
 }
+
+// upgradedConn is an HTTPUpgrade stream: raw bytes after the 101 response.
+type upgradedConn struct {
+	net.Conn
+	pending    []byte
+	remoteAddr net.Addr
+}
+
+func (u *upgradedConn) Read(p []byte) (int, error) {
+	if len(u.pending) > 0 {
+		n := copy(p, u.pending)
+		u.pending = u.pending[n:]
+		return n, nil
+	}
+	return u.Conn.Read(p)
+}
+
+func (u *upgradedConn) RemoteAddr() net.Addr {
+	if u.remoteAddr != nil {
+		return u.remoteAddr
+	}
+	return u.Conn.RemoteAddr()
+}
+
+func (u *upgradedConn) NetConn() net.Conn { return u.Conn }
