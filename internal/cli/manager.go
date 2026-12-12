@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/xmg665/xoga/internal/config"
+	"github.com/xmg665/xoga/internal/transport"
 	"github.com/xmg665/xoga/internal/version"
 )
 
@@ -176,6 +177,22 @@ func RunCommand(args []string) int {
 	case "help", "-h", "--help":
 		PrintUsage()
 		return 0
+	case "ech-keygen":
+		name := firstArg(rest)
+		if name == "" {
+			fmt.Fprintln(os.Stderr, "用法: xoga ech-keygen <公开域名>  (服务端 ECH KEYS 写入 ech_server_keys，ECH CONFIGS 给客户端)")
+			return 1
+		}
+		cfgPem, keyPem, err := transport.GenerateECHKeyPair(name)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fmt.Print(cfgPem)
+		fmt.Print(keyPem)
+		return 0
+	case "diag", "mem", "pprof":
+		return RunDiag(rest)
 	case "list", "ls":
 		PrintInstanceList()
 		return 0
@@ -249,6 +266,8 @@ func PrintUsage() {
 	fmt.Println("xoga log [name] -f                - 持续实时输出实例日志")
 	fmt.Println("xoga config [name]                - 查看实例配置文件内容")
 	fmt.Println("xoga config [name] k1=v1 k2=v2    - 快速修改或新增配置项")
+	fmt.Println("xoga diag [--save] [--gc] [addr]  - 内存排查: RSS/堆/goroutine，--save 保存两次快照对比")
+	fmt.Println("xoga ech-keygen <公开域名>         - 生成 ECH 密钥 (ech_server_keys)")
 	fmt.Println("xoga update [version]             - 在线安装/更新 xoga")
 	fmt.Println("xoga uninstall                    - 完全卸载 xoga 及所有实例")
 	fmt.Println("xoga version                      - 查看版本号")

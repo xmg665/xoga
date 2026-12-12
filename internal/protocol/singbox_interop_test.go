@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/xmg665/xoga/internal/config"
 	"github.com/xmg665/xoga/internal/panel"
 	"github.com/xmg665/xoga/internal/stats"
+	"github.com/xmg665/xoga/internal/transport"
 )
 
 const (
@@ -51,6 +53,8 @@ type interopCase struct {
 	https    bool // fetch over HTTPS (exercises Vision direct copy)
 	udp      bool
 	udpOrder bool // also check that a burst of datagrams keeps its order
+	cfgFn    func(*config.Config)
+	extra    []map[string]any // extra outbounds; server/server_port default to the xoga node
 }
 
 func TestSingBoxInterop(t *testing.T) {
@@ -145,6 +149,63 @@ func TestSingBoxInterop(t *testing.T) {
 			outbound: map[string]any{"type": "anytls", "password": interopPass, "tls": insecureTLS}, udp: true},
 	}
 
+	echCfg, echKeys, err := transport.GenerateECHKeyPair("cover.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echTLS := map[string]any{"enabled": true, "server_name": "localhost", "insecure": true,
+		"ech": map[string]any{"enabled": true, "config": strings.Split(strings.TrimSpace(echCfg), "\n")}}
+	setECH := func(c *config.Config) { c.ECHServerKeys = echKeys }
+	cases = append(cases,
+		interopCase{name: "vless-httpupgrade", spec: panel.NodeSpec{Protocol: "vless", Network: "httpupgrade", WSPath: "/hu"}, cred: interopUUID,
+			outbound: map[string]any{"type": "vless", "uuid": interopUUID, "transport": map[string]any{"type": "httpupgrade", "path": "/hu"}}, udp: true},
+		interopCase{name: "vmess-httpupgrade-tls", spec: panel.NodeSpec{Protocol: "vmess", Network: "httpupgrade", WSPath: "/hu", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "vmess", "uuid": interopUUID, "tls": insecureTLS, "transport": map[string]any{"type": "httpupgrade", "path": "/hu"}}, udp: true},
+		interopCase{name: "vless-grpc-tls", spec: panel.NodeSpec{Protocol: "vless", Network: "grpc", GRPCServiceName: "gs", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "vless", "uuid": interopUUID, "tls": insecureTLS, "transport": map[string]any{"type": "grpc", "service_name": "gs"}}, udp: true},
+		interopCase{name: "trojan-grpc-tls", spec: panel.NodeSpec{Protocol: "trojan", Network: "grpc", GRPCServiceName: "tg", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "trojan", "password": interopPass, "tls": insecureTLS, "transport": map[string]any{"type": "grpc", "service_name": "tg"}}, udp: true},
+		interopCase{name: "vmess-grpc-h2c", spec: panel.NodeSpec{Protocol: "vmess", Network: "grpc", GRPCServiceName: "vg"}, cred: interopUUID,
+			outbound: map[string]any{"type": "vmess", "uuid": interopUUID, "transport": map[string]any{"type": "grpc", "service_name": "vg"}}, udp: true},
+		interopCase{name: "anytls-ech", spec: panel.NodeSpec{Protocol: "anytls", Network: "tcp", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "anytls", "password": interopPass, "tls": echTLS}, udp: true, cfgFn: setECH},
+		interopCase{name: "trojan-ech", spec: panel.NodeSpec{Protocol: "trojan", Network: "tcp", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "trojan", "password": interopPass, "tls": echTLS}, cfgFn: setECH},
+		interopCase{name: "hysteria2-ech", spec: panel.NodeSpec{Protocol: "hysteria2", Network: "quic", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
+			outbound: map[string]any{"type": "hysteria2", "password": interopPass, "tls": echTLS}, udp: true, cfgFn: setECH},
+		interopCase{name: "ss-simple-obfs-http", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "aes-128-gcm"}, cred: interopPass,
+			outbound: map[string]any{"type": "shadowsocks", "method": "aes-128-gcm", "password": interopPass, "plugin": "obfs-local", "plugin_opts": "obfs=http;obfs-host=www.bing.com"},
+			cfgFn:    func(c *config.Config) { c.SSObfs = "simple_obfs_http" }},
+		interopCase{name: "ss2022-simple-obfs-tls", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "2022-blake3-aes-128-gcm"}, cred: usrKey,
+			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": usrKey, "plugin": "obfs-local", "plugin_opts": "obfs=tls;obfs-host=www.bing.com"},
+			cfgFn:    func(c *config.Config) { c.SSObfs = "simple_obfs_tls" }},
+		interopCase{name: "ss-shadowtls-v3", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "aes-128-gcm"}, cred: interopPass,
+			outbound: map[string]any{"type": "shadowsocks", "method": "aes-128-gcm", "password": interopPass, "detour": "stls"},
+			extra: []map[string]any{{"type": "shadowtls", "tag": "stls", "version": 3, "password": "stls-pw",
+				"tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true}}},
+			cfgFn: func(c *config.Config) {
+				c.SSObfs = "shadow_tls"
+				c.SSShadowTLSPassword = "stls-pw"
+				c.SSShadowTLSServer = httpsSrv.Listener.Addr().String()
+			}},
+		interopCase{name: "ss2022-shadowtls-v2", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "2022-blake3-aes-128-gcm"}, cred: usrKey,
+			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": usrKey, "detour": "stls"},
+			extra: []map[string]any{{"type": "shadowtls", "tag": "stls", "version": 2, "password": "stls-pw",
+				"tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true}}},
+			cfgFn: func(c *config.Config) {
+				c.SSObfs = "shadow_tls"
+				c.SSShadowTLSVersion = 2
+				c.SSShadowTLSPassword = "stls-pw"
+				c.SSShadowTLSServer = httpsSrv.Listener.Addr().String()
+			}},
+		interopCase{name: "tuic-bbr", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "tuic", "uuid": interopUUID, "password": interopUUID, "congestion_control": "bbr", "tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true, "alpn": []string{"h3"}}}, udp: true},
+		interopCase{name: "tuic-cubic-quic-udp", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost", TUICCongestionControl: "cubic"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "tuic", "uuid": interopUUID, "password": interopUUID, "udp_relay_mode": "quic", "tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true, "alpn": []string{"h3"}}}, udp: true},
+		interopCase{name: "tuic-ech", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
+			outbound: map[string]any{"type": "tuic", "uuid": interopUUID, "password": interopUUID, "tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true, "alpn": []string{"h3"}, "ech": echTLS["ech"]}}, udp: true, cfgFn: setECH},
+	)
+
 	// REALITY must work with every common uTLS fingerprint (chrome failed before session
 	// tickets were disabled). The "ios" and "edge" fingerprints are left out on purpose:
 	// they offer no X25519MLKEM768 key share and xtls/reality (like Xray) rejects such
@@ -167,7 +228,7 @@ func TestSingBoxInterop(t *testing.T) {
 
 func runInteropCase(t *testing.T, bin string, tc interopCase, httpURL, httpsURL string, body []byte, udpEchoPort uint16) {
 	network := "tcp"
-	if tc.spec.Protocol == "hysteria2" {
+	if tc.spec.Protocol == "hysteria2" || tc.spec.Protocol == "tuic" {
 		network = "udp"
 	}
 	srvPort := freeLocalPort(t, network)
@@ -177,6 +238,9 @@ func runInteropCase(t *testing.T, bin string, tc interopCase, httpURL, httpsURL 
 	cfg.ListenPort = srvPort
 	if tc.selfCert {
 		cfg.CertMode = "self"
+	}
+	if tc.cfgFn != nil {
+		tc.cfgFn(cfg)
 	}
 	tr := stats.NewTracker(cfg)
 	users, _, _, _ := tr.ReconcileUsers([]stats.SyncUserSpec{{ID: 1, UUIDOrPass: tc.cred, RemainBytes: -1}})
@@ -197,10 +261,18 @@ func runInteropCase(t *testing.T, bin string, tc interopCase, httpURL, httpsURL 
 	for k, v := range tc.outbound {
 		ob[k] = v
 	}
+	outbounds := []any{ob}
+	for _, e := range tc.extra {
+		x := map[string]any{"server": "127.0.0.1", "server_port": srvPort}
+		for k, v := range e {
+			x[k] = v
+		}
+		outbounds = append(outbounds, x)
+	}
 	sbCfg := map[string]any{
 		"log":       map[string]any{"level": "warn"},
 		"inbounds":  []any{map[string]any{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": socksPort}},
-		"outbounds": []any{ob},
+		"outbounds": outbounds,
 		"route":     map[string]any{"final": "proxy"},
 	}
 	dir := t.TempDir()

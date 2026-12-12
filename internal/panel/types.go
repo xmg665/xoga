@@ -20,21 +20,23 @@ var ErrNotModified = errors.New("panel resource not modified (304)")
 
 // NodeSpec represents normalized inbound server parameters pulled from the panel.
 type NodeSpec struct {
-	Protocol       string // vless, vmess, trojan, shadowsocks, hysteria2, anytls
-	ListenIP       string
-	ServerPort     int
-	Network        string // tcp, ws, quic
-	WSPath         string
-	WSHost         string
-	Cipher         string // aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305, 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm
-	ServerKey      string // Shadowsocks-2022 base64 PSK
-	TLSMode        int    // 0: none, 1: tls, 2: reality
-	ServerName     string
-	Flow           string // e.g. xtls-rprx-vision
-	PullInterval   int
-	PushInterval   int
-	Routes         []acl.DynamicRoute
-	ConfigChecksum string
+	Protocol        string // vless, vmess, trojan, shadowsocks, hysteria2, anytls
+	ListenIP        string
+	ServerPort      int
+	Network         string // tcp, ws, quic
+	WSPath          string
+	WSHost          string
+	GRPCServiceName string // grpc transport serviceName
+	XHTTPMode       string // xhttp transport mode (auto, packet-up, stream-up, stream-one)
+	Cipher          string // aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305, 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm
+	ServerKey       string // Shadowsocks-2022 base64 PSK
+	TLSMode         int    // 0: none, 1: tls, 2: reality
+	ServerName      string
+	Flow            string // e.g. xtls-rprx-vision
+	PullInterval    int
+	PushInterval    int
+	Routes          []acl.DynamicRoute
+	ConfigChecksum  string
 
 	// REALITY parameters (`tls == 2` or `security=reality`)
 	RealityDest        string
@@ -48,6 +50,25 @@ type NodeSpec struct {
 	Hy2Obfs           string
 	Hy2ObfsPassword   string
 	Hy2IgnoreClientBW bool
+
+	TUICCongestionControl string
+	TUICZeroRTT           bool
+	TUICZeroRTTSet        bool
+
+	MieruTransport      string
+	MieruTrafficPattern string
+	MieruPortRange      string
+
+	SSRMethod   string
+	SSRPassword string
+	SSRProtocol string
+	SSRObfs     string
+
+	SSObfs              string // shadow_tls | simple_obfs_http | simple_obfs_tls (raw panel value)
+	SSObfsHost          string
+	SSShadowTLSVersion  int
+	SSShadowTLSPassword string
+	SSShadowTLSServer   string
 
 	// AnyTLS parameters (`anytls`)
 	AnyTLSPaddingScheme string
@@ -148,4 +169,19 @@ func NewKeepAliveHTTPClient(maxPerHost int) *http.Client {
 			return nil
 		},
 	}
+}
+
+// NormalizeNetwork maps panel transport names onto the ones xoga serves.
+func NormalizeNetwork(n string) string {
+	switch n = strings.ToLower(strings.TrimSpace(n)); n {
+	case "websocket":
+		return "ws"
+	case "http-upgrade", "http_upgrade":
+		return "httpupgrade"
+	case "gun":
+		return "grpc"
+	case "splithttp", "split-http":
+		return "xhttp"
+	}
+	return n
 }

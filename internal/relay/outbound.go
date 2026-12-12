@@ -140,6 +140,8 @@ func dialSingleOutbound(
 		return dialNodeTrojan(ctx, out, targetHost, targetPort, resolver, timeout)
 	case "vless":
 		return dialNodeVLESS(ctx, out, targetHost, targetPort, resolver, timeout)
+	case "wireguard", "wg":
+		return dialNodeWireGuard(ctx, out, route, targetHost, targetPort, resolver, timeout)
 	default:
 		return nil, fmt.Errorf("unsupported outbound type %q", out.Type)
 	}
@@ -387,6 +389,9 @@ func ResolveUDPTargetForRoute(ctx context.Context, host string, port uint16, rou
 		if out.ListenStrategy != "" {
 			strat = dns.ParseStrategy(out.ListenStrategy)
 			hasStrat = true
+		}
+		if t == "wireguard" || t == "wg" {
+			strat, hasStrat = WGStrategy(*out)
 		}
 		if t == "direct" || t == "" {
 			directBind = out
@@ -1561,6 +1566,12 @@ func DialUDPForRoute(ctx context.Context, route acl.OutboundTarget, preferIPv6 b
 		switch strings.ToLower(out.Type) {
 		case "block":
 			return nil, errors.New("UDP blocked by route outbound")
+		case "wireguard", "wg":
+			pc, err := dialWireGuardUDP(ctx, out, preferIPv6, resolver)
+			if err == nil {
+				return pc, nil
+			}
+			lastErr = err
 		case "socks5", "socks":
 			if ctx.Err() != nil {
 				if lastErr == nil {

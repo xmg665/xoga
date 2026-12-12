@@ -26,8 +26,12 @@
   - `vless` / `reality`：VLESS v0 TCP / UDP，原生支持 **VLESS-REALITY**（X25519 + TLS 1.3 零证书抗探测伪装）与 **XTLS-Vision (`xtls-rprx-vision`)** 内层握手填充与零开销直通解包
   - `hysteria2` / `hy2` / `hysteria`：**Hysteria 2**（QUIC + HTTP/3 `233` 鉴权与 `404` Web 伪装、双向 QUIC TCP 流、RFC 9221 QUIC Datagram 原生 UDP 分片转发、可选 `salamander` BLAKE2b 混淆、与官方服务端一致的 **Brutal** 拥塞控制（按客户端声明带宽与节点 `up_mbps` 取小值发送；客户端未声明带宽时默认 BBR，可用 `hy2_congestion=reno` 改回传统拥塞控制）；QUIC 使用 Hysteria 官方维护的 `apernet/quic-go` 分支）
   - `anytls`：**AnyTLS v1 & v2**（TLS 之上单连接多路复用会话、`SHA-256` 零分配鉴权、`cmdSYNACK` 状态协商、动态 `paddingScheme` 下发及 `sing-box` `sp.v2.udp-over-tcp.arpa` UDP 转发）
+  - `tuic`：**TUIC v5**（QUIC，UUID + 密码鉴权，面板密码默认用用户 UUID；`cubic`（默认，同 heki）/ `bbr` / `new_reno` 拥塞控制，UDP 支持 native 与 quic 两种中继模式，默认开 0-RTT，`tuic_disable_udp` / `tuic_max_idle_time` / `tuic_*_window` 与 heki 同名；基于 sing-box 同款 `sing-quic` 实现）
+  - `naive`：**NaiveProxy**（TLS 上的 HTTP/2 与 HTTP/1.1 `CONNECT`，Basic 认证用用户 UUID/密码，支持 naive 前 8 帧填充协议；非代理请求和认证失败返回 nginx 404 或走 `fallback_addr`；`naive_enable_tls=false` 可放在 TLS 反代后面）
+  - `mieru`：**Mieru**（TCP 或 UDP 承载，`mieru_transport` / 面板 `transport`，用户名和密码都是用户 UUID；面板同步新用户无需重启；支持 `traffic_pattern`、UDP 转发；基于上游 mieru 库）
+  - `ssr`：**ShadowsocksR 单端口多用户**（`server_type=ssr`，或 SSPanel `custom_config` 里 `protocol` 填 `auth_*`）。协议 `auth_aes128_md5` / `auth_aes128_sha1` / `auth_chain_a` / `auth_chain_b`，混淆 `plain` / `http_simple` / `http_post` / `tls1.2_ticket_auth`，加密 `aes-*-cfb` / `aes-*-ctr` / `chacha20-ietf` / `rc4-md5` / `none`。客户端协议参数填 `用户ID:密码`（密码为面板里的连接密码，没有时用 UUID）。只支持 TCP。
   - `trojan`：Trojan TCP / Trojan-UDP Associate（SHA-224 `[56]byte` O(1) 无锁检索）
-  - `shadowsocks` / `ss`：经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）及 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`，支持单密钥与 V2Board/Xboard `server_key` 多用户 **EIH** 身份头）
+  - `shadowsocks` / `ss`：经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）及 **Shadowsocks-2022**；插件 `ss_obfs=shadow_tls`（**ShadowTLS v1/v2/v3**，探测流量原样转给握手站点）、`simple_obfs_http`、`simple_obfs_tls`，也读取面板 `obfs` / `plugin` + `plugin_opts`（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`，支持单密钥与 V2Board/Xboard `server_key` 多用户 **EIH** 身份头）
   - `vmess` / `v2ray`：现代 VMess AEAD（AES-128-GCM / ChaCha20-Poly1305 / Shake128 长度掩码与 `GlobalPadding` 混淆 / VMess UDP-over-TCP，内置无锁 IP→User `O(1)` 缓存与零分配栈上 KDF）
 - **会员到期与超流毫秒级强踢保障**：
   - 账户到期、禁用或流量耗尽后，不仅**新连接立即拒绝**，且自动触发 `DisableAndKick()` **毫秒级强制断开该用户所有已建立的存量 TCP / WebSocket / QUIC / 多路复用 / UDP 长连接**（杜绝不断流白嫖），同时将断开前的尾数流量完整兜底上报面板；若面板下发 `transfer_enable` 配额，还支持传输中原子级实时扣减秒断。
@@ -37,12 +41,17 @@
   - 兼容原版 `vaxilu/soga` Docker 环境变量无配置文件启动（`IS_DOCKER=true` + 环境变量注入 + 自动兼容 `/etc/soga/routes.toml` 挂载路径）
 - **传输与中转特性**：
   - 原生 TCP / TLS 1.2 & 1.3（支持手动证书热重载、内置 Let's Encrypt `cert_mode=http` 自动签发、内存自签 ECDSA P-256 证书、`force_close_ssl=true` 反代落盘）
+  - HTTPUpgrade（`network=httpupgrade`，握手后裸流，CDN 友好）与 gRPC（`network=grpc`，gun 协议 `Tun` / `TunMulti`，TLS 或 h2c 明文，`serviceName` 从面板读取）
+  - XHTTP / SplitHTTP（`network=xhttp`，兼容 Xray 默认格式：`stream-one`、`stream-up`、`packet-up` 三种模式，面板 `mode` 可限定；TLS h2、明文 h2c、HTTP/1.1 都能用，适合套 CDN）
+  - TLS 入站支持服务端 **ECH**：`xoga ech-keygen <公开域名>` 生成密钥，`ech_server_keys=` 填 ECH KEYS（文件路径或 PEM 文本），ECH CONFIGS 发给客户端
   - WebSocket（RFC 6455 零依赖升级、支持 `?ed=2048` `Sec-WebSocket-Protocol` Early Data、自动透传 `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For` 真实客户端 IP）
   - HAProxy **PROXY Protocol v1 & v2**（`proxy_protocol=true` 中转真实 IP 识别）
   - 零分配首包协议嗅探（TLS ClientHello SNI、HTTP Host、BitTorrent / DHT / uTP / Tracker 协议自动封禁）与审计/分流路由（`blockList`、`whiteList`、`routes.toml`、面板下发动态路由）
   - **流媒体 DNS 解锁与多协议路由分流解锁（支持 5 秒自动热重载，无需重启）**：
     - `dns.yml`：支持 UDP / TCP / **DoH (`https://.../dns-query`)** 分流解析、支持 `ipv4_only` / `ipv6_only` / `ipv4_first` 策略与远程 `dns_config_url`
     - `routes.toml`：100% 兼容 `soga` 原生 `[[routes]]` + `[[routes.Outs]]`（支持本机 **WARP `socks` `:40000`**、`socks5`、`http`、`ss`、`trojan`、`vless` 落地机轮询/主备容灾及双栈 `ipv6_only` / 指定网卡源 IP 直连）
+    - **WireGuard 出站**（`type="wireguard"`，与 heki 同字段：`server` `port` `private_key` `public_key` `address` `pre_shared_key` `mtu` `keepalive` `dns` `reserved`）：内置用户态 wireguard-go + gVisor 协议栈，不需要内核模块和 root 网卡，TCP/UDP 都走隧道；`reserved` 支持 WARP；同一密钥共用一条隧道，5 分钟无连接自动关闭。面板 `custom_outbounds`（heki / sing-box / Xray 三种写法）配合路由 `action_value=<tag>` 也能用
+
     - 内置零内存流媒体/AI `geosite:` 规则集（`netflix`、`disney`、`openai`、`claude`、`gemini`、`perplexity`、`grok`、`tiktok`、`bahamut` 等开箱即用，无需几十 MB 的 `.dat` 文件）
     - 默认开启 `domain_sniff=true` 自动识别客户端预解析 IP 并还原真实 SNI/Host 域名，杜绝客户端本地 DNS 污染导致漏解锁
     - 完整实战配置见 👉 **[《流媒体 DNS 解锁与路由分流解锁完整教程 (docs/UNLOCK_GUIDE.md)》](docs/UNLOCK_GUIDE.md)**
@@ -132,7 +141,7 @@ xoga version                      # 查看版本号
 ```ini
 # 基础对接配置
 type=v2board                 # 可选: v2board, newv2board, xboard, sspanel
-server_type=auto             # 默认 auto 自动从面板获取协议 (亦支持手动指定 vless, trojan, ss, vmess, hy2, anytls)
+server_type=auto             # 默认 auto 自动从面板获取协议 (亦支持手动指定 vless, trojan, ss, vmess, hy2, anytls, tuic)
 node_id=1
 api=webapi
 
@@ -194,7 +203,21 @@ mem_limit_mb=128             # Go 运行时 GOMEMLIMIT 软内存上限 (MiB)
 gc_percent=50                # GOGC 回收百分比，降低常驻堆体积
 conn_idle_sec=300            # 空闲 TCP 连接回收秒数
 udp_idle_sec=60              # 空闲 UDP 会话回收秒数
+pprof_addr=                  # 诊断端口，默认 127.0.0.1:6060（占用时顺延），off 关闭
 ```
+
+### 内存排查
+
+节点默认在 `127.0.0.1:6060` 开 pprof 诊断端口（只监听本机，多开实例被占用时顺延到 6061-6070，启动日志会打印 `pprof enabled on ...`）。
+
+```bash
+xoga diag                    # 列出每个实例的 RSS、Alloc、HeapInuse/Idle/Released、goroutine 数
+xoga diag --gc               # 先 GC 再读，看真实存活堆
+xoga diag --save --interval 5m   # 间隔 5 分钟保存两次 heap + goroutine 快照
+go tool pprof -top -base heap-1.pb.gz heap-2.pb.gz   # 对比两次快照看谁在涨
+```
+
+判断方法：RSS 和 `Alloc`、goroutine 数持续上涨不回落才可能是泄漏；VSZ 大、`TotalAlloc` 累积增长是正常的；`HeapIdle` 高但 `HeapReleased` 接近它说明内存已经还给系统。Docker bridge 网络下要在容器里执行。反馈问题时附上快照目录、协议类型和在线人数。
 
 ---
 

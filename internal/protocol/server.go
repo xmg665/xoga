@@ -22,7 +22,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	mieruproto "github.com/enfein/mieru/v3/pkg/protocol"
+
 	"github.com/apernet/quic-go"
+	shadowtls "github.com/sagernet/sing-shadowtls"
 
 	"github.com/xmg665/xoga/internal/acl"
 	"github.com/xmg665/xoga/internal/bufpool"
@@ -116,7 +119,7 @@ func buildUserIndexInternal(proto, cipherName string, users []*stats.UserEntry, 
 	needVLESS := proto == "" || proto == "vless"
 	needVMess := proto == "" || proto == "vmess"
 	needAnyTLS := proto == "" || proto == "anytls"
-	needHy2 := proto == "" || proto == "hysteria2"
+	needHy2 := proto == "" || proto == "hysteria2" || proto == "naive" || proto == "mieru"
 	needSS := ssKeyLen > 0 || proto == "shadowsocks"
 
 	idx := &UserIndex{
@@ -313,11 +316,17 @@ type Server struct {
 	userIdx atomic.Pointer[UserIndex]
 	aclEng  atomic.Pointer[acl.Engine]
 
-	tcpLn        net.Listener
-	udpConn      net.PacketConn
-	tlsProv      *transport.TLSProvider
-	hy2Transport *quic.Transport
-	hy2Listener  *quic.Listener
+	tcpLn         net.Listener
+	udpConn       net.PacketConn
+	tlsProv       *transport.TLSProvider
+	hy2Transport  *quic.Transport
+	tuic          *tuicState
+	shadowTLS     *shadowtls.Service
+	mieru         *mieruproto.Mux
+	ssr           *ssrState
+	xhttp         xhttpState
+	mieruUsersSum atomic.Uint64
+	hy2Listener   *quic.Listener
 
 	closed      atomic.Bool
 	wg          sync.WaitGroup
@@ -448,6 +457,9 @@ func (s *Server) UpdateUsers(idx *UserIndex) {
 	s.userIdx.Store(idx)
 	s.hotRing.Reset()
 	s.legacy.sync(idx)
+	s.syncTUICUsers(idx)
+	s.syncMieruUsers(idx)
+	s.syncSSRUsers(idx)
 }
 
 func (s *Server) UpdateACL(eng *acl.Engine) {
@@ -474,6 +486,19 @@ func (s *Server) Start() error {
 	if s.spec.Protocol == "hysteria2" {
 		return s.startHysteria2(addr)
 	}
+	if s.spec.Protocol == "tuic" {
+		return s.startTUIC(addr)
+	}
+	if s.spec.Protocol == "mieru" {
+		return s.startMieru(listenIP, port)
+	}
+
+	if err := s.initSSR(); err != nil {
+		return err
+	}
+	if err := s.initSSPlugin(); err != nil {
+		return err
+	}
 
 	rawLn, err := listenTCP(context.Background(), addr, s.cfg.MPTCP)
 	if err != nil {
@@ -489,7 +514,7 @@ func (s *Server) Start() error {
 	}
 
 	needReality := !s.cfg.ForceCloseSSL && s.spec.TLSMode == 2
-	needTLS := !s.cfg.ForceCloseSSL && !needReality && (s.spec.TLSMode > 0 || s.spec.Protocol == "anytls" || s.cfg.CertFile != "" || s.cfg.CertMode == "http" || s.cfg.CertMode == "self")
+	needTLS := !s.cfg.ForceCloseSSL && !needReality && (s.spec.TLSMode > 0 || s.spec.Protocol == "anytls" || (s.spec.Protocol == "naive" && !s.cfg.NaiveDisableTLS) || s.cfg.CertFile != "" || s.cfg.CertMode == "http" || s.cfg.CertMode == "self")
 
 	if needReality {
 		rln, rerr := transport.BuildRealityListener(ln, transport.RealityOptions{
@@ -524,7 +549,7 @@ func (s *Server) Start() error {
 	go s.acceptLoop()
 
 	// Start native UDP listener for Shadowsocks (classic AEAD and 2022) over raw network
-	if s.spec.Protocol == "shadowsocks" && s.spec.Network != "ws" && !needTLS && !needReality {
+	if s.spec.Protocol == "shadowsocks" && (s.spec.Network == "" || s.spec.Network == "tcp") && !needTLS && !needReality {
 		udpConn, err := net.ListenPacket("udp", addr)
 		if err != nil {
 			logger.Warnf("Shadowsocks UDP listen %s failed (TCP still active): %v", addr, err)
@@ -545,6 +570,13 @@ func (s *Server) Close() {
 		return
 	}
 	s.legacy.close()
+	s.closeTUIC()
+	s.closeXHTTP()
+	if s.mieru != nil {
+		// Mux.Close frees the sockets at once but then waits for its
+		// maintenance ticker (up to ~10s); don't hold node shutdown for that.
+		go func(m *mieruproto.Mux) { _ = m.Close() }(s.mieru)
+	}
 	if s.hy2Listener != nil {
 		_ = s.hy2Listener.Close()
 	}
@@ -603,7 +635,11 @@ func (s *Server) handleConn(conn net.Conn) {
 	relay.TuneTCP(conn)
 	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
 
-	if s.spec.Network == "ws" {
+	if s.spec.Network == "xhttp" {
+		s.serveXHTTPConn(conn)
+		return
+	}
+	if s.spec.Network == "ws" || s.spec.Network == "httpupgrade" {
 		// Never conflate L4 ProxyProtocol with L7 HTTP forwarded headers: L4 relays pass
 		// real client IP via PROXY header and do not strip client-spoofed CF-Connecting-IP/XFF.
 		// Trust forwarded headers only when trust_forwarded_ip=true, peer is loopback/private,
@@ -615,6 +651,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			HeaderMode:        s.forwardedIPHeader,
 			CaptureRejects:    s.cfg.FallbackAddr != "" || len(s.cfg.FallbackRules) > 0,
 			Heartbeat:         time.Duration(s.cfg.WSHeartbeat) * time.Second,
+			Raw:               s.spec.Network == "httpupgrade",
+		}
+		if opts.Raw {
+			opts.Heartbeat = 0
 		}
 		if s.cfg.WSCheckHost && strings.TrimSpace(s.spec.WSHost) != "" {
 			opts.ExpectedHosts = strings.Split(s.spec.WSHost, ",")
@@ -631,6 +671,18 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 		conn = wsConn
 	}
+	if s.spec.Network == "grpc" {
+		s.serveGRPC(conn)
+		return
+	}
+	if s.serveSSPlugin(conn) {
+		return
+	}
+	s.dispatchStream(conn)
+}
+
+// dispatchStream runs the node's protocol handler on an accepted (and transport-unwrapped) stream.
+func (s *Server) dispatchStream(conn net.Conn) {
 	if s.isBanned(conn) {
 		drainProbe(conn)
 		return
@@ -647,6 +699,10 @@ func (s *Server) handleConn(conn net.Conn) {
 		s.handleVMess(conn)
 	case "anytls":
 		s.handleAnyTLS(conn)
+	case "naive":
+		s.serveNaive(conn)
+	case "ssr":
+		s.handleSSR(conn)
 	}
 }
 

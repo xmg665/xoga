@@ -109,15 +109,46 @@ type Config struct {
 	Hy2Congestion      string // "bbr" (default) or "reno": used when the client declares no bandwidth
 	Hy2DownMbps        int
 	Hy2IgnoreClientBW  bool
+	ECHServerKeys      string // "ECH KEYS" PEM (or file path) enabling server-side Encrypted Client Hello on TLS inbounds
 	Hy2Masquerade      string // https://site to reverse-proxy, or file:/dir, for non-Hysteria HTTP/3 requests
 	AnyTLSPadding      string
-	DefaultDNS         []string
-	DNSStrategy        string // ipv4_first, ipv6_first, ipv4_only, ipv6_only
-	DNSCacheTime       int    // minutes (soga `dns_cache_time=10`)
-	DNSConfigURL       string // optional remote URL to fetch dns.yml
-	DomainSniff        bool   // rewrite target IP with sniffed SNI/Host (Soga/Xray destOverride: ["http","tls"], routeOnly=false)
-	ForceDomainSniff   bool   // always rewrite target IP with sniffed SNI/Host
-	LogLevel           string
+
+	// TUIC v5 local overrides
+	TUICCongestionControl  string   // cubic | new_reno | bbr (default bbr)
+	TUICZeroRTT            bool     // allow 0-RTT handshakes
+	TUICAuthTimeoutSec     int      // seconds a connection has to authenticate (default 3)
+	TUICHeartbeatSec       int      // server heartbeat interval (default 10)
+	TUICALPN               []string // TLS ALPN (default h3)
+	GRPCServiceName        string   // local gRPC serviceName override
+	NaiveDisableTLS        bool     // naive_enable_tls=false: plain h2c/HTTP CONNECT behind a TLS-terminating proxy
+	MieruTransport         string   // TCP (default) | UDP
+	MieruTrafficPattern    string   // base64 TrafficPattern protobuf
+	MieruUserHintMandatory bool
+	MieruTCPIdleSec        int
+
+	SSRMethod   string // SSR stream cipher (aes-256-cfb, chacha20-ietf, rc4-md5, none ...)
+	SSRPassword string // SSR single-port (mu) password
+	SSRProtocol string // auth_aes128_md5 | auth_aes128_sha1 | auth_chain_a | auth_chain_b
+	SSRObfs     string // plain | http_simple | http_post | tls1.2_ticket_auth
+
+	// Shadowsocks plugins (heki ss_obfs): shadow_tls | simple_obfs_http | simple_obfs_tls
+	SSObfs              string
+	SSShadowTLSVersion  int
+	SSShadowTLSPassword string
+	SSShadowTLSServer   string
+	TUICUsePasswd       bool // authenticate with the panel password instead of the UUID
+	TUICZeroRTTSet      bool
+	TUICDisableUDP      bool
+	TUICMaxIdleSec      int    // QUIC idle timeout (default 15)
+	TUICStreamWindow    uint64 // per-stream receive window in bytes (0 = quic-go default)
+	TUICConnWindow      uint64 // per-connection receive window in bytes
+	DefaultDNS          []string
+	DNSStrategy         string // ipv4_first, ipv6_first, ipv4_only, ipv6_only
+	DNSCacheTime        int    // minutes (soga `dns_cache_time=10`)
+	DNSConfigURL        string // optional remote URL to fetch dns.yml
+	DomainSniff         bool   // rewrite target IP with sniffed SNI/Host (Soga/Xray destOverride: ["http","tls"], routeOnly=false)
+	ForceDomainSniff    bool   // always rewrite target IP with sniffed SNI/Host
+	LogLevel            string
 
 	// Rule file paths
 	BlockListPath string
@@ -276,9 +307,9 @@ func (c *Config) ApplyKV(key, val string) {
 		if val != "" {
 			c.WebAPIKey = val
 		}
-	case "cert_file":
+	case "cert_file", "naive_cert_file", "tuic_cert_file", "hysteria_cert_file", "anytls_cert_file":
 		c.CertFile = val
-	case "key_file":
+	case "key_file", "naive_key_file", "tuic_key_file", "hysteria_key_file", "anytls_key_file":
 		c.KeyFile = val
 	case "cert_mode":
 		c.CertMode = strings.ToLower(val)
@@ -504,6 +535,8 @@ func (c *Config) ApplyKV(key, val string) {
 		c.Hy2UpMbps, _ = strconv.Atoi(strings.TrimSpace(val))
 	case "hy2_down_mbps", "down_mbps", "hysteria_down_mbps":
 		c.Hy2DownMbps, _ = strconv.Atoi(strings.TrimSpace(val))
+	case "ech_server_keys", "ech_keys", "anytls_ech_server_keys", "hysteria_ech_server_keys", "tuic_ech_server_keys":
+		c.ECHServerKeys = strings.TrimSpace(val)
 	case "hy2_masquerade", "hysteria_masquerade":
 		c.Hy2Masquerade = strings.TrimSpace(val)
 	case "hy2_congestion", "congestion":
@@ -571,6 +604,67 @@ func (c *Config) ApplyKV(key, val string) {
 		c.FallbackRules = ParseFallbackRules(val)
 	case "fallback_addr", "fallback":
 		c.FallbackAddr = strings.TrimSpace(val)
+	case "tuic_congestion_control", "congestion_control":
+		c.TUICCongestionControl = strings.ToLower(strings.TrimSpace(val))
+	case "tuic_zero_rtt_handshake", "zero_rtt_handshake":
+		c.TUICZeroRTT = parseBool(val, true)
+		c.TUICZeroRTTSet = true
+	case "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name":
+		c.GRPCServiceName = strings.TrimSpace(val)
+	case "ss_obfs", "ss_plugin":
+		c.SSObfs = strings.TrimSpace(val)
+	case "ss_shadow_tls_version", "shadow_tls_version":
+		c.SSShadowTLSVersion, _ = strconv.Atoi(strings.TrimSpace(val))
+	case "ss_shadow_tls_password", "shadow_tls_password":
+		c.SSShadowTLSPassword = strings.TrimSpace(val)
+	case "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake":
+		c.SSShadowTLSServer = strings.TrimSpace(val)
+	case "ssr_method", "ssr_cipher":
+		c.SSRMethod = strings.ToLower(strings.TrimSpace(val))
+	case "ssr_password", "ssr_mu_password":
+		c.SSRPassword = strings.TrimSpace(val)
+	case "ssr_protocol":
+		c.SSRProtocol = strings.ToLower(strings.TrimSpace(val))
+	case "ssr_obfs":
+		c.SSRObfs = strings.ToLower(strings.TrimSpace(val))
+	case "ssr_protocol_param", "ssr_obfs_param":
+		// client-side only; accepted for heki config compatibility
+	case "mieru_transport":
+		c.MieruTransport = strings.ToUpper(strings.TrimSpace(val))
+	case "mieru_traffic_pattern":
+		c.MieruTrafficPattern = strings.TrimSpace(val)
+	case "mieru_user_hint_is_mandatory":
+		c.MieruUserHintMandatory = parseBool(val, false)
+	case "mieru_tcp_idle_timeout":
+		c.MieruTCPIdleSec = parseSecs(val)
+		if c.MieruTCPIdleSec > 0 && c.MieruTCPIdleSec < 60 {
+			c.MieruTCPIdleSec = 60
+		}
+	case "mieru_multiplexing", "mieru_handshake_timeout", "mieru_empty_timeout":
+		// accepted for heki config compatibility; client-side or handled by the mux defaults
+	case "naive_enable_tls":
+		c.NaiveDisableTLS = !parseBool(val, true)
+	case "tuic_disable_udp":
+		c.TUICDisableUDP = parseBool(val, false)
+	case "tuic_max_idle_time":
+		c.TUICMaxIdleSec = parseSecs(val)
+	case "tuic_initial_stream_window", "tuic_max_stream_window":
+		c.TUICStreamWindow = parseMB(val)
+	case "tuic_initial_conn_window", "tuic_max_conn_window":
+		c.TUICConnWindow = parseMB(val)
+	case "tuic_auth_timeout":
+		c.TUICAuthTimeoutSec = parseSecs(val)
+	case "tuic_heartbeat":
+		c.TUICHeartbeatSec = parseSecs(val)
+	case "tuic_alpn":
+		c.TUICALPN = nil
+		for _, a := range strings.Split(val, ",") {
+			if a = strings.TrimSpace(a); a != "" {
+				c.TUICALPN = append(c.TUICALPN, a)
+			}
+		}
+	case "tuic_use_password":
+		c.TUICUsePasswd = parseBool(val, false)
 	case "pprof_addr":
 		c.PprofAddr = strings.TrimSpace(val)
 	case "force_proxy_protocol":
@@ -672,7 +766,7 @@ func fallbackSogaRulePath(primary, fallback string) string {
 var knownEnvKeys = []string{
 	"type", "server_type", "node_id", "soga_key", "api",
 	"webapi_url", "webapi_key", "webapi_mukey",
-	"cert_file", "key_file", "cert_mode", "cert_domain", "cert_key_length", "dns_provider", "force_close_ssl",
+	"cert_file", "key_file", "naive_cert_file", "tuic_cert_file", "hysteria_cert_file", "anytls_cert_file", "naive_key_file", "tuic_key_file", "hysteria_key_file", "anytls_key_file", "cert_mode", "cert_domain", "cert_key_length", "dns_provider", "force_close_ssl",
 	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "trust_forwarded_ip", "ws_check_host", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
 	"redis_ip_limit_enable", "redis_enable", "redis_ip_limit_addr", "redis_addr",
 	"redis_ip_limit_password", "redis_password", "redis_ip_limit_db", "redis_db",
@@ -691,12 +785,12 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "fallback_addr", "fallback_rules",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "naive_enable_tls", "ssr_method", "ssr_cipher", "ssr_password", "ssr_mu_password", "ssr_protocol", "ssr_obfs", "ssr_protocol_param", "ssr_obfs_param", "mieru_transport", "mieru_traffic_pattern", "mieru_user_hint_is_mandatory", "mieru_tcp_idle_timeout", "mieru_multiplexing", "mieru_handshake_timeout", "mieru_empty_timeout", "ss_obfs", "ss_plugin", "ss_shadow_tls_version", "shadow_tls_version", "ss_shadow_tls_password", "shadow_tls_password", "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
 	"listen", "auto_out_ip", "mptcp", "ws_heartbeat", "ss_decrypt_concurrency",
 	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
 	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",
 	"rules_update_interval", "submit_traffic_min_traffic", "traffic_state_dir", "tcp_timeout", "udp_timeout",
-	"force_vmess_aead", "dns_rules_url", "dns_rules_file", "hy2_masquerade", "hysteria_masquerade",
+	"force_vmess_aead", "dns_rules_url", "dns_rules_file", "hy2_masquerade", "hysteria_masquerade", "ech_server_keys",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
@@ -761,9 +855,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unsupported panel type %q (supported: v2board, newv2board, xboard, sspanel)", c.Type)
 	}
 	switch c.NormalizedServerType() {
-	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls":
+	case "auto", "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "anytls", "tuic", "naive", "mieru", "ssr":
 	default:
-		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls)", c.ServerType)
+		return fmt.Errorf("unsupported server_type %q (supported: v2ray, vmess, vless, reality, trojan, ss, shadowsocks, hy2, hysteria2, anytls, tuic, naive, mieru, ssr)", c.ServerType)
 	}
 	return nil
 }
@@ -803,6 +897,14 @@ func (c *Config) NormalizedServerType() string {
 		return "hysteria2"
 	case "anytls":
 		return "anytls"
+	case "tuic", "tuic5", "tuic-v5":
+		return "tuic"
+	case "naive", "naiveproxy":
+		return "naive"
+	case "mieru":
+		return "mieru"
+	case "ssr", "shadowsocksr":
+		return "ssr"
 	default:
 		return ""
 	}
@@ -1083,4 +1185,35 @@ func ParseFallbackRules(raw string) []FallbackRule {
 		}
 	}
 	return out
+}
+
+// parseSecs parses "15", "15s", "2m" or "1m30s" into whole seconds (0 on error).
+func parseSecs(v string) int {
+	v = strings.TrimSpace(v)
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return n
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return int(d / time.Second)
+	}
+	return 0
+}
+
+// parseMB parses a window size: a bare number is MB, or "512KB" / "8MB" / bytes with "B".
+func parseMB(v string) uint64 {
+	v = strings.ToUpper(strings.TrimSpace(v))
+	mult := uint64(1 << 20)
+	switch {
+	case strings.HasSuffix(v, "MB"):
+		v = strings.TrimSuffix(v, "MB")
+	case strings.HasSuffix(v, "KB"):
+		v, mult = strings.TrimSuffix(v, "KB"), 1<<10
+	case strings.HasSuffix(v, "B"):
+		v, mult = strings.TrimSuffix(v, "B"), 1
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || f <= 0 {
+		return 0
+	}
+	return uint64(f * float64(mult))
 }

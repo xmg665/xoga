@@ -241,7 +241,20 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 			} else if parseAnyInt(cc["security"]) > 0 || cc["security"] == "tls" || cc["tls"] == "1" || cc["tls"] == true || parseAnyInt(cc["tls"]) > 0 {
 				spec.TLSMode = 1
 			}
-			if pStr, ok := cc["protocol"].(string); ok {
+			if pStr, ok := cc["protocol"].(string); ok && isSSRProtocolName(pStr) {
+				// SSR node: custom_config carries the SSR protocol plugin name
+				spec.Protocol = "ssr"
+				spec.SSRProtocol = strings.ToLower(strings.TrimSpace(pStr))
+				spec.SSRMethod = spec.Cipher
+				if o, ok := cc["obfs"].(string); ok {
+					spec.SSRObfs = strings.ToLower(strings.TrimSpace(o))
+				}
+				if pw, ok := cc["mu_password"].(string); ok {
+					spec.SSRPassword = pw
+				} else if pw, ok := cc["passwd"].(string); ok {
+					spec.SSRPassword = pw
+				}
+			} else if pStr, ok := cc["protocol"].(string); ok {
 				if np := normalizePanelProtoName(pStr); np != "" {
 					spec.Protocol = np
 				}
@@ -891,4 +904,9 @@ func (c *SSPanelClient) doPost(ctx context.Context, fullURL string, v any) error
 		}
 	}
 	return nil
+}
+
+func isSSRProtocolName(p string) bool {
+	p = strings.ToLower(strings.TrimSpace(p))
+	return strings.HasPrefix(p, "auth_aes128") || strings.HasPrefix(p, "auth_chain")
 }

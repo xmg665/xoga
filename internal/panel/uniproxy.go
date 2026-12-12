@@ -105,7 +105,7 @@ func (c *UniProxyClient) endpointWithType(action, nt string) string {
 }
 
 var autoUniProxyProbeTypes = []string{
-	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls",
+	"vless", "vmess", "v2ray", "trojan", "hysteria2", "hysteria", "shadowsocks", "anytls", "tuic", "naive", "mieru",
 }
 
 func normalizePanelProtoName(s string) string {
@@ -122,34 +122,51 @@ func normalizePanelProtoName(s string) string {
 		return "hysteria2"
 	case "anytls":
 		return "anytls"
+	case "tuic", "tuic5", "tuic-v5":
+		return "tuic"
+	case "naive", "naiveproxy":
+		return "naive"
+	case "mieru":
+		return "mieru"
+	case "ssr", "shadowsocksr":
+		return "ssr"
 	default:
 		return ""
 	}
 }
 
 type uniConfigResp struct {
-	Protocol        string          `json:"protocol"`
-	ServerType      string          `json:"server_type"`
-	ListenIP        string          `json:"listen_ip"`
-	ServerPort      int             `json:"server_port"`
-	Network         string          `json:"network"`
-	NetworkSettings json.RawMessage `json:"networkSettings"`
-	NetSettingsAlt  json.RawMessage `json:"network_settings"`
-	Cipher          string          `json:"cipher"`
-	ServerKey       string          `json:"server_key"`
-	TLS             int             `json:"tls"`
-	TLSSettings     json.RawMessage `json:"tls_settings"`
-	TLSSettingsAlt  json.RawMessage `json:"tlsSettings"`
-	Host            string          `json:"host"`
-	ServerName      string          `json:"server_name"`
-	Flow            string          `json:"flow"`
-	Version         int             `json:"version"`
-	UpMbps          int             `json:"up_mbps"`
-	DownMbps        int             `json:"down_mbps"`
-	Obfs            string          `json:"obfs"`
-	ObfsPassword    string          `json:"obfs-password"`
-	ObfsPasswordAlt string          `json:"obfs_password"`
-	PaddingScheme   json.RawMessage `json:"padding_scheme"`
+	Protocol        string            `json:"protocol"`
+	ServerType      string            `json:"server_type"`
+	ListenIP        string            `json:"listen_ip"`
+	ServerPort      int               `json:"server_port"`
+	Network         string            `json:"network"`
+	NetworkSettings json.RawMessage   `json:"networkSettings"`
+	NetSettingsAlt  json.RawMessage   `json:"network_settings"`
+	Cipher          string            `json:"cipher"`
+	ServerKey       string            `json:"server_key"`
+	TLS             int               `json:"tls"`
+	TLSSettings     json.RawMessage   `json:"tls_settings"`
+	TLSSettingsAlt  json.RawMessage   `json:"tlsSettings"`
+	Host            string            `json:"host"`
+	ServerName      string            `json:"server_name"`
+	Flow            string            `json:"flow"`
+	Version         int               `json:"version"`
+	UpMbps          int               `json:"up_mbps"`
+	DownMbps        int               `json:"down_mbps"`
+	Obfs            string            `json:"obfs"`
+	ObfsPassword    string            `json:"obfs-password"`
+	ObfsPasswordAlt string            `json:"obfs_password"`
+	PaddingScheme   json.RawMessage   `json:"padding_scheme"`
+	Congestion      string            `json:"congestion_control"`
+	Transport       string            `json:"transport"`
+	TrafficPattern  string            `json:"traffic_pattern"`
+	PortRange       string            `json:"port_range"`
+	ObfsSettings    json.RawMessage   `json:"obfs_settings"`
+	Plugin          string            `json:"plugin"`
+	PluginOpts      string            `json:"plugin_opts"`
+	ZeroRTT         any               `json:"zero_rtt_handshake"`
+	CustomOutbounds []json.RawMessage `json:"custom_outbounds"`
 	Routes          []struct {
 		ID          int             `json:"id"`
 		Match       json.RawMessage `json:"match"`
@@ -289,7 +306,22 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 		spec.Hy2ObfsPassword = strings.TrimSpace(raw.Obfs)
 		spec.Hy2Obfs = "salamander"
 	}
-	if proto == "hysteria2" || proto == "anytls" {
+	if proto == "shadowsocks" {
+		applySSPlugin(spec, raw.Obfs, raw.ObfsSettings, raw.Plugin, raw.PluginOpts)
+	}
+	if proto == "mieru" {
+		spec.MieruTransport = strings.ToUpper(strings.TrimSpace(raw.Transport))
+		spec.MieruTrafficPattern = strings.TrimSpace(raw.TrafficPattern)
+		spec.MieruPortRange = strings.TrimSpace(raw.PortRange)
+	}
+	if proto == "tuic" {
+		spec.TUICCongestionControl = strings.ToLower(strings.TrimSpace(raw.Congestion))
+		if raw.ZeroRTT != nil {
+			spec.TUICZeroRTTSet = true
+			spec.TUICZeroRTT = parseAnyInt(raw.ZeroRTT) == 1 || raw.ZeroRTT == true
+		}
+	}
+	if proto == "hysteria2" || proto == "anytls" || proto == "tuic" || (proto == "naive" && !c.cfg.NaiveDisableTLS) {
 		if spec.TLSMode == 0 {
 			spec.TLSMode = 1
 		}
@@ -303,6 +335,7 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	if spec.ListenIP == "" {
 		spec.ListenIP = "0.0.0.0"
 	}
+	spec.Network = NormalizeNetwork(spec.Network)
 	if spec.Network == "" {
 		if proto == "hysteria2" {
 			spec.Network = "quic"
@@ -332,12 +365,20 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	}
 	if len(nsBytes) > 2 {
 		var ns struct {
-			Path    string            `json:"path"`
-			Headers map[string]string `json:"headers"`
-			Host    string            `json:"host"`
+			Path         string            `json:"path"`
+			Headers      map[string]string `json:"headers"`
+			Host         string            `json:"host"`
+			ServiceName  string            `json:"serviceName"`
+			ServiceName2 string            `json:"service_name"`
+			Mode         string            `json:"mode"`
 		}
 		if json.Unmarshal(nsBytes, &ns) == nil {
 			spec.WSPath = ns.Path
+			spec.GRPCServiceName = ns.ServiceName
+			if spec.GRPCServiceName == "" {
+				spec.GRPCServiceName = ns.ServiceName2
+			}
+			spec.XHTTPMode = strings.ToLower(ns.Mode)
 			if ns.Host != "" {
 				spec.WSHost = ns.Host
 			} else if h, ok := ns.Headers["Host"]; ok {
@@ -404,14 +445,19 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 		spec.RealityPrivateKey = base64.RawURLEncoding.EncodeToString(sum[:])
 	}
 
-	// Convert dynamic panel routes
+	// Convert dynamic panel routes; action_value may name a custom_outbounds tag.
+	outByTag := customOutboundsByTag(raw.CustomOutbounds)
 	for _, r := range raw.Routes {
 		matches := parseRouteMatches(r.Match)
 		if len(matches) > 0 {
+			action, value := r.Action, r.ActionValue
+			if js, ok := outByTag[strings.TrimSpace(value)]; ok {
+				action, value = "proxy", js
+			}
 			spec.Routes = append(spec.Routes, acl.DynamicRoute{
 				Matches:     matches,
-				Action:      r.Action,
-				ActionValue: r.ActionValue,
+				Action:      action,
+				ActionValue: value,
 			})
 		}
 	}
@@ -883,4 +929,70 @@ func truncateMsg(b []byte) string {
 		return s[:200] + "..."
 	}
 	return s
+}
+
+// applySSPlugin reads Shadowsocks obfs / SIP003 plugin settings from the panel:
+// Xboard `obfs` + `obfs_settings{host}`, or `plugin` + `plugin_opts`
+// ("obfs=http;obfs-host=x" for simple-obfs, "host=x;password=y;version=3" for shadow-tls).
+func applySSPlugin(spec *NodeSpec, obfs string, settings json.RawMessage, plugin, opts string) {
+	o := strings.ToLower(strings.TrimSpace(obfs))
+	if o != "" && o != "none" && o != "plain" {
+		spec.SSObfs = o
+	}
+	if len(settings) > 0 {
+		var st struct {
+			Host string `json:"host"`
+		}
+		if json.Unmarshal(settings, &st) == nil {
+			spec.SSObfsHost = strings.TrimSpace(st.Host)
+		}
+	}
+	kv := map[string]string{}
+	for _, part := range strings.Split(opts, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok {
+			kv[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		}
+	}
+	switch p := strings.ToLower(strings.TrimSpace(plugin)); {
+	case strings.Contains(p, "shadow-tls") || strings.Contains(p, "shadow_tls") || strings.Contains(p, "shadowtls"):
+		spec.SSObfs = "shadow_tls"
+		spec.SSShadowTLSPassword = kv["password"]
+		spec.SSShadowTLSServer = kv["host"]
+		if v, err := strconv.Atoi(kv["version"]); err == nil {
+			spec.SSShadowTLSVersion = v
+		}
+	case strings.Contains(p, "obfs"):
+		if m := kv["obfs"]; m != "" {
+			spec.SSObfs = m
+		}
+		if h := kv["obfs-host"]; h != "" {
+			spec.SSObfsHost = h
+		}
+	}
+}
+
+// customOutboundsByTag indexes panel custom_outbounds JSON objects by tag.
+func customOutboundsByTag(list []json.RawMessage) map[string]string {
+	if len(list) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(list))
+	for _, raw := range list {
+		var h struct {
+			Tag  string `json:"tag"`
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &h) != nil {
+			continue
+		}
+		tag := strings.TrimSpace(h.Tag)
+		if tag == "" {
+			tag = strings.TrimSpace(h.Name)
+		}
+		if tag != "" {
+			m[tag] = string(raw)
+		}
+	}
+	return m
 }
