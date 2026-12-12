@@ -59,6 +59,11 @@ type NodeSpec struct {
 	MieruTrafficPattern string
 	MieruPortRange      string
 
+	SSRMethod   string
+	SSRPassword string
+	SSRProtocol string
+	SSRObfs     string
+
 	SSObfs              string // shadow_tls | simple_obfs_http | simple_obfs_tls (raw panel value)
 	SSObfsHost          string
 	SSShadowTLSVersion  int

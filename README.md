@@ -29,6 +29,7 @@
   - `tuic`：**TUIC v5**（QUIC，UUID + 密码鉴权，面板密码默认用用户 UUID；`cubic`（默认，同 heki）/ `bbr` / `new_reno` 拥塞控制，UDP 支持 native 与 quic 两种中继模式，默认开 0-RTT，`tuic_disable_udp` / `tuic_max_idle_time` / `tuic_*_window` 与 heki 同名；基于 sing-box 同款 `sing-quic` 实现）
   - `naive`：**NaiveProxy**（TLS 上的 HTTP/2 与 HTTP/1.1 `CONNECT`，Basic 认证用用户 UUID/密码，支持 naive 前 8 帧填充协议；非代理请求和认证失败返回 nginx 404 或走 `fallback_addr`；`naive_enable_tls=false` 可放在 TLS 反代后面）
   - `mieru`：**Mieru**（TCP 或 UDP 承载，`mieru_transport` / 面板 `transport`，用户名和密码都是用户 UUID；面板同步新用户无需重启；支持 `traffic_pattern`、UDP 转发；基于上游 mieru 库）
+  - `ssr`：**ShadowsocksR 单端口多用户**（`server_type=ssr`，或 SSPanel `custom_config` 里 `protocol` 填 `auth_*`）。协议 `auth_aes128_md5` / `auth_aes128_sha1` / `auth_chain_a` / `auth_chain_b`，混淆 `plain` / `http_simple` / `http_post` / `tls1.2_ticket_auth`，加密 `aes-*-cfb` / `aes-*-ctr` / `chacha20-ietf` / `rc4-md5` / `none`。客户端协议参数填 `用户ID:密码`（密码为面板里的连接密码，没有时用 UUID）。只支持 TCP。
   - `trojan`：Trojan TCP / Trojan-UDP Associate（SHA-224 `[56]byte` O(1) 无锁检索）
   - `shadowsocks` / `ss`：经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）及 **Shadowsocks-2022**；插件 `ss_obfs=shadow_tls`（**ShadowTLS v1/v2/v3**，探测流量原样转给握手站点）、`simple_obfs_http`、`simple_obfs_tls`，也读取面板 `obfs` / `plugin` + `plugin_opts`（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`，支持单密钥与 V2Board/Xboard `server_key` 多用户 **EIH** 身份头）
   - `vmess` / `v2ray`：现代 VMess AEAD（AES-128-GCM / ChaCha20-Poly1305 / Shake128 长度掩码与 `GlobalPadding` 混淆 / VMess UDP-over-TCP，内置无锁 IP→User `O(1)` 缓存与零分配栈上 KDF）

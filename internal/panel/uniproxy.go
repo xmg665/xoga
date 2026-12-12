@@ -128,6 +128,8 @@ func normalizePanelProtoName(s string) string {
 		return "naive"
 	case "mieru":
 		return "mieru"
+	case "ssr", "shadowsocksr":
+		return "ssr"
 	default:
 		return ""
 	}

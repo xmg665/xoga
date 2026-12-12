@@ -122,6 +122,9 @@ func TestPanelAutoProtocolDetectionSSPanelAndUniProxy(t *testing.T) {
 	ssMux.HandleFunc("/mod_mu/nodes/972/info", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ret":1,"data":{"sort":15,"method":"None","server":"jp5.help600.com;port=443|ports=444-8443|up=1000|down=500|obfs=salamander|obfs-password=sec"}}`))
 	})
+	ssMux.HandleFunc("/mod_mu/nodes/990/info", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ret":1,"data":{"sort":0,"method":"aes-256-cfb","server":"ssr.example.com","custom_config":{"offset_port_node":8388,"protocol":"auth_chain_a","obfs":"tls1.2_ticket_auth","mu_password":"mupw"}}}`))
+	})
 	ssSrv := httptest.NewServer(ssMux)
 	defer ssSrv.Close()
 
@@ -154,6 +157,10 @@ func TestPanelAutoProtocolDetectionSSPanelAndUniProxy(t *testing.T) {
 	}
 	if sp := checkSS(972); sp.Protocol != "hysteria2" || sp.Network != "quic" || sp.TLSMode != 1 || sp.ServerName != "jp5.help600.com" || sp.Hy2UpMbps != 1000 || sp.Hy2DownMbps != 500 || sp.Hy2ObfsPassword != "sec" {
 		t.Fatalf("node 972 expected hysteria2 sni=jp5.help600.com 1000/500Mbps, got %+v", sp)
+	}
+
+	if sp := checkSS(990); sp.Protocol != "ssr" || sp.ServerPort != 8388 || sp.SSRProtocol != "auth_chain_a" || sp.SSRObfs != "tls1.2_ticket_auth" || sp.SSRMethod != "aes-256-cfb" || sp.SSRPassword != "mupw" {
+		t.Fatalf("node 990 expected ssr auth_chain_a/tls1.2_ticket_auth, got %+v", sp)
 	}
 
 	// 2. UniProxy with server_type=auto when panel requires `node_type=trojan` -> auto-probes & latches!

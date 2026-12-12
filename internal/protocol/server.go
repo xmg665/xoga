@@ -323,6 +323,7 @@ type Server struct {
 	tuic          *tuicState
 	shadowTLS     *shadowtls.Service
 	mieru         *mieruproto.Mux
+	ssr           *ssrState
 	xhttp         xhttpState
 	mieruUsersSum atomic.Uint64
 	hy2Listener   *quic.Listener
@@ -458,6 +459,7 @@ func (s *Server) UpdateUsers(idx *UserIndex) {
 	s.legacy.sync(idx)
 	s.syncTUICUsers(idx)
 	s.syncMieruUsers(idx)
+	s.syncSSRUsers(idx)
 }
 
 func (s *Server) UpdateACL(eng *acl.Engine) {
@@ -491,6 +493,9 @@ func (s *Server) Start() error {
 		return s.startMieru(listenIP, port)
 	}
 
+	if err := s.initSSR(); err != nil {
+		return err
+	}
 	if err := s.initSSPlugin(); err != nil {
 		return err
 	}
@@ -696,6 +701,8 @@ func (s *Server) dispatchStream(conn net.Conn) {
 		s.handleAnyTLS(conn)
 	case "naive":
 		s.serveNaive(conn)
+	case "ssr":
+		s.handleSSR(conn)
 	}
 }
 
