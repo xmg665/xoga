@@ -153,6 +153,9 @@ type uniConfigResp struct {
 	ObfsPasswordAlt string          `json:"obfs_password"`
 	PaddingScheme   json.RawMessage `json:"padding_scheme"`
 	Congestion      string          `json:"congestion_control"`
+	ObfsSettings    json.RawMessage `json:"obfs_settings"`
+	Plugin          string          `json:"plugin"`
+	PluginOpts      string          `json:"plugin_opts"`
 	ZeroRTT         any             `json:"zero_rtt_handshake"`
 	Routes          []struct {
 		ID          int             `json:"id"`
@@ -292,6 +295,9 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	if spec.Hy2Obfs != "" && spec.Hy2Obfs != "salamander" && spec.Hy2ObfsPassword == "" {
 		spec.Hy2ObfsPassword = strings.TrimSpace(raw.Obfs)
 		spec.Hy2Obfs = "salamander"
+	}
+	if proto == "shadowsocks" {
+		applySSPlugin(spec, raw.Obfs, raw.ObfsSettings, raw.Plugin, raw.PluginOpts)
 	}
 	if proto == "tuic" {
 		spec.TUICCongestionControl = strings.ToLower(strings.TrimSpace(raw.Congestion))
@@ -903,4 +909,45 @@ func truncateMsg(b []byte) string {
 		return s[:200] + "..."
 	}
 	return s
+}
+
+// applySSPlugin reads Shadowsocks obfs / SIP003 plugin settings from the panel:
+// Xboard `obfs` + `obfs_settings{host}`, or `plugin` + `plugin_opts`
+// ("obfs=http;obfs-host=x" for simple-obfs, "host=x;password=y;version=3" for shadow-tls).
+func applySSPlugin(spec *NodeSpec, obfs string, settings json.RawMessage, plugin, opts string) {
+	o := strings.ToLower(strings.TrimSpace(obfs))
+	if o != "" && o != "none" && o != "plain" {
+		spec.SSObfs = o
+	}
+	if len(settings) > 0 {
+		var st struct {
+			Host string `json:"host"`
+		}
+		if json.Unmarshal(settings, &st) == nil {
+			spec.SSObfsHost = strings.TrimSpace(st.Host)
+		}
+	}
+	kv := map[string]string{}
+	for _, part := range strings.Split(opts, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok {
+			kv[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		}
+	}
+	switch p := strings.ToLower(strings.TrimSpace(plugin)); {
+	case strings.Contains(p, "shadow-tls") || strings.Contains(p, "shadow_tls") || strings.Contains(p, "shadowtls"):
+		spec.SSObfs = "shadow_tls"
+		spec.SSShadowTLSPassword = kv["password"]
+		spec.SSShadowTLSServer = kv["host"]
+		if v, err := strconv.Atoi(kv["version"]); err == nil {
+			spec.SSShadowTLSVersion = v
+		}
+	case strings.Contains(p, "obfs"):
+		if m := kv["obfs"]; m != "" {
+			spec.SSObfs = m
+		}
+		if h := kv["obfs-host"]; h != "" {
+			spec.SSObfsHost = h
+		}
+	}
 }

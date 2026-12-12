@@ -6,6 +6,7 @@ require (
 	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
 	github.com/sagernet/sing v0.9.0-beta.4
 	github.com/sagernet/sing-quic v0.7.2-0.20261204043913-9b628e33ef1b
+	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db
 	github.com/xtls/reality v0.0.0-20261108102217-4a26e87788f5
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.62.0

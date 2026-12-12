@@ -55,6 +55,12 @@ type NodeSpec struct {
 	TUICZeroRTT           bool
 	TUICZeroRTTSet        bool
 
+	SSObfs              string // shadow_tls | simple_obfs_http | simple_obfs_tls (raw panel value)
+	SSObfsHost          string
+	SSShadowTLSVersion  int
+	SSShadowTLSPassword string
+	SSShadowTLSServer   string
+
 	// AnyTLS parameters (`anytls`)
 	AnyTLSPaddingScheme string
 }

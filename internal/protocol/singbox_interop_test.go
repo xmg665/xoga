@@ -54,6 +54,7 @@ type interopCase struct {
 	udp      bool
 	udpOrder bool // also check that a burst of datagrams keeps its order
 	cfgFn    func(*config.Config)
+	extra    []map[string]any // extra outbounds; server/server_port default to the xoga node
 }
 
 func TestSingBoxInterop(t *testing.T) {
@@ -172,6 +173,31 @@ func TestSingBoxInterop(t *testing.T) {
 			outbound: map[string]any{"type": "trojan", "password": interopPass, "tls": echTLS}, cfgFn: setECH},
 		interopCase{name: "hysteria2-ech", spec: panel.NodeSpec{Protocol: "hysteria2", Network: "quic", TLSMode: 1, ServerName: "localhost"}, cred: interopPass, selfCert: true,
 			outbound: map[string]any{"type": "hysteria2", "password": interopPass, "tls": echTLS}, udp: true, cfgFn: setECH},
+		interopCase{name: "ss-simple-obfs-http", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "aes-128-gcm"}, cred: interopPass,
+			outbound: map[string]any{"type": "shadowsocks", "method": "aes-128-gcm", "password": interopPass, "plugin": "obfs-local", "plugin_opts": "obfs=http;obfs-host=www.bing.com"},
+			cfgFn: func(c *config.Config) { c.SSObfs = "simple_obfs_http" }},
+		interopCase{name: "ss2022-simple-obfs-tls", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "2022-blake3-aes-128-gcm"}, cred: usrKey,
+			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": usrKey, "plugin": "obfs-local", "plugin_opts": "obfs=tls;obfs-host=www.bing.com"},
+			cfgFn: func(c *config.Config) { c.SSObfs = "simple_obfs_tls" }},
+		interopCase{name: "ss-shadowtls-v3", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "aes-128-gcm"}, cred: interopPass,
+			outbound: map[string]any{"type": "shadowsocks", "method": "aes-128-gcm", "password": interopPass, "detour": "stls"},
+			extra: []map[string]any{{"type": "shadowtls", "tag": "stls", "version": 3, "password": "stls-pw",
+				"tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true}}},
+			cfgFn: func(c *config.Config) {
+				c.SSObfs = "shadow_tls"
+				c.SSShadowTLSPassword = "stls-pw"
+				c.SSShadowTLSServer = httpsSrv.Listener.Addr().String()
+			}},
+		interopCase{name: "ss2022-shadowtls-v2", spec: panel.NodeSpec{Protocol: "shadowsocks", Network: "tcp", Cipher: "2022-blake3-aes-128-gcm"}, cred: usrKey,
+			outbound: map[string]any{"type": "shadowsocks", "method": "2022-blake3-aes-128-gcm", "password": usrKey, "detour": "stls"},
+			extra: []map[string]any{{"type": "shadowtls", "tag": "stls", "version": 2, "password": "stls-pw",
+				"tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true}}},
+			cfgFn: func(c *config.Config) {
+				c.SSObfs = "shadow_tls"
+				c.SSShadowTLSVersion = 2
+				c.SSShadowTLSPassword = "stls-pw"
+				c.SSShadowTLSServer = httpsSrv.Listener.Addr().String()
+			}},
 		interopCase{name: "tuic-bbr", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost"}, cred: interopUUID, selfCert: true,
 			outbound: map[string]any{"type": "tuic", "uuid": interopUUID, "password": interopUUID, "congestion_control": "bbr", "tls": map[string]any{"enabled": true, "server_name": "localhost", "insecure": true, "alpn": []string{"h3"}}}, udp: true},
 		interopCase{name: "tuic-cubic-quic-udp", spec: panel.NodeSpec{Protocol: "tuic", TLSMode: 1, ServerName: "localhost", TUICCongestionControl: "cubic"}, cred: interopUUID, selfCert: true,
@@ -235,10 +261,18 @@ func runInteropCase(t *testing.T, bin string, tc interopCase, httpURL, httpsURL 
 	for k, v := range tc.outbound {
 		ob[k] = v
 	}
+	outbounds := []any{ob}
+	for _, e := range tc.extra {
+		x := map[string]any{"server": "127.0.0.1", "server_port": srvPort}
+		for k, v := range e {
+			x[k] = v
+		}
+		outbounds = append(outbounds, x)
+	}
 	sbCfg := map[string]any{
 		"log":       map[string]any{"level": "warn"},
 		"inbounds":  []any{map[string]any{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": socksPort}},
-		"outbounds": []any{ob},
+		"outbounds": outbounds,
 		"route":     map[string]any{"final": "proxy"},
 	}
 	dir := t.TempDir()

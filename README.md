@@ -28,7 +28,7 @@
   - `anytls`：**AnyTLS v1 & v2**（TLS 之上单连接多路复用会话、`SHA-256` 零分配鉴权、`cmdSYNACK` 状态协商、动态 `paddingScheme` 下发及 `sing-box` `sp.v2.udp-over-tcp.arpa` UDP 转发）
   - `tuic`：**TUIC v5**（QUIC，UUID + 密码鉴权，面板密码默认用用户 UUID；`cubic`（默认，同 heki）/ `bbr` / `new_reno` 拥塞控制，UDP 支持 native 与 quic 两种中继模式，默认开 0-RTT，`tuic_disable_udp` / `tuic_max_idle_time` / `tuic_*_window` 与 heki 同名；基于 sing-box 同款 `sing-quic` 实现）
   - `trojan`：Trojan TCP / Trojan-UDP Associate（SHA-224 `[56]byte` O(1) 无锁检索）
-  - `shadowsocks` / `ss`：经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）及 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`，支持单密钥与 V2Board/Xboard `server_key` 多用户 **EIH** 身份头）
+  - `shadowsocks` / `ss`：经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）及 **Shadowsocks-2022**；插件 `ss_obfs=shadow_tls`（**ShadowTLS v1/v2/v3**，探测流量原样转给握手站点）、`simple_obfs_http`、`simple_obfs_tls`，也读取面板 `obfs` / `plugin` + `plugin_opts`（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`，支持单密钥与 V2Board/Xboard `server_key` 多用户 **EIH** 身份头）
   - `vmess` / `v2ray`：现代 VMess AEAD（AES-128-GCM / ChaCha20-Poly1305 / Shake128 长度掩码与 `GlobalPadding` 混淆 / VMess UDP-over-TCP，内置无锁 IP→User `O(1)` 缓存与零分配栈上 KDF）
 - **会员到期与超流毫秒级强踢保障**：
   - 账户到期、禁用或流量耗尽后，不仅**新连接立即拒绝**，且自动触发 `DisableAndKick()` **毫秒级强制断开该用户所有已建立的存量 TCP / WebSocket / QUIC / 多路复用 / UDP 长连接**（杜绝不断流白嫖），同时将断开前的尾数流量完整兜底上报面板；若面板下发 `transfer_enable` 配额，还支持传输中原子级实时扣减秒断。

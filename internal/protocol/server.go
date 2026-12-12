@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go"
+	shadowtls "github.com/sagernet/sing-shadowtls"
 
 	"github.com/xmg665/xoga/internal/acl"
 	"github.com/xmg665/xoga/internal/bufpool"
@@ -318,6 +319,7 @@ type Server struct {
 	tlsProv      *transport.TLSProvider
 	hy2Transport *quic.Transport
 	tuic         *tuicState
+	shadowTLS    *shadowtls.Service
 	hy2Listener  *quic.Listener
 
 	closed      atomic.Bool
@@ -478,6 +480,10 @@ func (s *Server) Start() error {
 	}
 	if s.spec.Protocol == "tuic" {
 		return s.startTUIC(addr)
+	}
+
+	if err := s.initSSPlugin(); err != nil {
+		return err
 	}
 
 	rawLn, err := listenTCP(context.Background(), addr, s.cfg.MPTCP)
@@ -643,6 +649,9 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 	if s.spec.Network == "grpc" {
 		s.serveGRPC(conn)
+		return
+	}
+	if s.serveSSPlugin(conn) {
 		return
 	}
 	s.dispatchStream(conn)
