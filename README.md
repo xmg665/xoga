@@ -194,7 +194,21 @@ mem_limit_mb=128             # Go 运行时 GOMEMLIMIT 软内存上限 (MiB)
 gc_percent=50                # GOGC 回收百分比，降低常驻堆体积
 conn_idle_sec=300            # 空闲 TCP 连接回收秒数
 udp_idle_sec=60              # 空闲 UDP 会话回收秒数
+pprof_addr=                  # 诊断端口，默认 127.0.0.1:6060（占用时顺延），off 关闭
 ```
+
+### 内存排查
+
+节点默认在 `127.0.0.1:6060` 开 pprof 诊断端口（只监听本机，多开实例被占用时顺延到 6061-6070，启动日志会打印 `pprof enabled on ...`）。
+
+```bash
+xoga diag                    # 列出每个实例的 RSS、Alloc、HeapInuse/Idle/Released、goroutine 数
+xoga diag --gc               # 先 GC 再读，看真实存活堆
+xoga diag --save --interval 5m   # 间隔 5 分钟保存两次 heap + goroutine 快照
+go tool pprof -top -base heap-1.pb.gz heap-2.pb.gz   # 对比两次快照看谁在涨
+```
+
+判断方法：RSS 和 `Alloc`、goroutine 数持续上涨不回落才可能是泄漏；VSZ 大、`TotalAlloc` 累积增长是正常的；`HeapIdle` 高但 `HeapReleased` 接近它说明内存已经还给系统。Docker bridge 网络下要在容器里执行。反馈问题时附上快照目录、协议类型和在线人数。
 
 ---
 

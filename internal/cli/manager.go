@@ -191,6 +191,8 @@ func RunCommand(args []string) int {
 		fmt.Print(cfgPem)
 		fmt.Print(keyPem)
 		return 0
+	case "diag", "mem", "pprof":
+		return RunDiag(rest)
 	case "list", "ls":
 		PrintInstanceList()
 		return 0
@@ -264,6 +266,8 @@ func PrintUsage() {
 	fmt.Println("xoga log [name] -f                - 持续实时输出实例日志")
 	fmt.Println("xoga config [name]                - 查看实例配置文件内容")
 	fmt.Println("xoga config [name] k1=v1 k2=v2    - 快速修改或新增配置项")
+	fmt.Println("xoga diag [--save] [--gc] [addr]  - 内存排查: RSS/堆/goroutine，--save 保存两次快照对比")
+	fmt.Println("xoga ech-keygen <公开域名>         - 生成 ECH 密钥 (ech_server_keys)")
 	fmt.Println("xoga update [version]             - 在线安装/更新 xoga")
 	fmt.Println("xoga uninstall                    - 完全卸载 xoga 及所有实例")
 	fmt.Println("xoga version                      - 查看版本号")

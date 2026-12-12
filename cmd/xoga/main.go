@@ -4,8 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"net/http"
-	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -14,7 +12,9 @@ import (
 	"github.com/xmg665/xoga/internal/cli"
 	"github.com/xmg665/xoga/internal/config"
 	"github.com/xmg665/xoga/internal/daemon"
+	"github.com/xmg665/xoga/internal/diag"
 	"github.com/xmg665/xoga/internal/logger"
+	"github.com/xmg665/xoga/internal/version"
 )
 
 func main() {
@@ -65,11 +65,17 @@ func runDaemon(args []string) int {
 	if cfg.ForwardExtraPortRequested {
 		logger.Warnf("forward_extra_port_enable is unsupported by xoga. Extra ports require an external forwarder.")
 	}
-	if cfg.PprofAddr != "" {
-		go func() {
-			logger.Infof("Starting pprof diagnostic server on %s", cfg.PprofAddr)
-			_ = http.ListenAndServe(cfg.PprofAddr, nil)
-		}()
+	if !diag.Disabled(cfg.PprofAddr) {
+		if ln, err := diag.Listen(cfg.PprofAddr); err != nil {
+			logger.Warnf("pprof diagnostic server not started: %v", err)
+		} else {
+			addr := ln.Addr().String()
+			if !diag.IsLoopback(addr) {
+				logger.Warnf("pprof_addr %s is not loopback: anyone who can reach it can read profiles", addr)
+			}
+			logger.Infof("pprof enabled on %s (xoga diag %s)", addr, addr)
+			go func() { _ = diag.Serve(ln, cfg.RawPath, version.Version) }()
+		}
 	}
 
 	agent, err := daemon.NewAgent(cfg)
