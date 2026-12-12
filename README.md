@@ -46,6 +46,8 @@
   - **流媒体 DNS 解锁与多协议路由分流解锁（支持 5 秒自动热重载，无需重启）**：
     - `dns.yml`：支持 UDP / TCP / **DoH (`https://.../dns-query`)** 分流解析、支持 `ipv4_only` / `ipv6_only` / `ipv4_first` 策略与远程 `dns_config_url`
     - `routes.toml`：100% 兼容 `soga` 原生 `[[routes]]` + `[[routes.Outs]]`（支持本机 **WARP `socks` `:40000`**、`socks5`、`http`、`ss`、`trojan`、`vless` 落地机轮询/主备容灾及双栈 `ipv6_only` / 指定网卡源 IP 直连）
+    - **WireGuard 出站**（`type="wireguard"`，与 heki 同字段：`server` `port` `private_key` `public_key` `address` `pre_shared_key` `mtu` `keepalive` `dns` `reserved`）：内置用户态 wireguard-go + gVisor 协议栈，不需要内核模块和 root 网卡，TCP/UDP 都走隧道；`reserved` 支持 WARP；同一密钥共用一条隧道，5 分钟无连接自动关闭。面板 `custom_outbounds`（heki / sing-box / Xray 三种写法）配合路由 `action_value=<tag>` 也能用
+
     - 内置零内存流媒体/AI `geosite:` 规则集（`netflix`、`disney`、`openai`、`claude`、`gemini`、`perplexity`、`grok`、`tiktok`、`bahamut` 等开箱即用，无需几十 MB 的 `.dat` 文件）
     - 默认开启 `domain_sniff=true` 自动识别客户端预解析 IP 并还原真实 SNI/Host 域名，杜绝客户端本地 DNS 污染导致漏解锁
     - 完整实战配置见 👉 **[《流媒体 DNS 解锁与路由分流解锁完整教程 (docs/UNLOCK_GUIDE.md)》](docs/UNLOCK_GUIDE.md)**

@@ -157,6 +157,7 @@ type uniConfigResp struct {
 	Plugin          string          `json:"plugin"`
 	PluginOpts      string          `json:"plugin_opts"`
 	ZeroRTT         any             `json:"zero_rtt_handshake"`
+	CustomOutbounds []json.RawMessage `json:"custom_outbounds"`
 	Routes          []struct {
 		ID          int             `json:"id"`
 		Match       json.RawMessage `json:"match"`
@@ -430,14 +431,19 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 		spec.RealityPrivateKey = base64.RawURLEncoding.EncodeToString(sum[:])
 	}
 
-	// Convert dynamic panel routes
+	// Convert dynamic panel routes; action_value may name a custom_outbounds tag.
+	outByTag := customOutboundsByTag(raw.CustomOutbounds)
 	for _, r := range raw.Routes {
 		matches := parseRouteMatches(r.Match)
 		if len(matches) > 0 {
+			action, value := r.Action, r.ActionValue
+			if js, ok := outByTag[strings.TrimSpace(value)]; ok {
+				action, value = "proxy", js
+			}
 			spec.Routes = append(spec.Routes, acl.DynamicRoute{
 				Matches:     matches,
-				Action:      r.Action,
-				ActionValue: r.ActionValue,
+				Action:      action,
+				ActionValue: value,
 			})
 		}
 	}
@@ -950,4 +956,29 @@ func applySSPlugin(spec *NodeSpec, obfs string, settings json.RawMessage, plugin
 			spec.SSObfsHost = h
 		}
 	}
+}
+
+// customOutboundsByTag indexes panel custom_outbounds JSON objects by tag.
+func customOutboundsByTag(list []json.RawMessage) map[string]string {
+	if len(list) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(list))
+	for _, raw := range list {
+		var h struct {
+			Tag  string `json:"tag"`
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &h) != nil {
+			continue
+		}
+		tag := strings.TrimSpace(h.Tag)
+		if tag == "" {
+			tag = strings.TrimSpace(h.Name)
+		}
+		if tag != "" {
+			m[tag] = string(raw)
+		}
+	}
+	return m
 }

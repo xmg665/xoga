@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"net"
@@ -83,6 +84,17 @@ type OutboundNode struct {
 	// SoftBind binds to ListenIPv4/ListenIPv6 only for targets of the same family and dials
 	// the other family unbound (used by auto_out_ip, where only the inbound IP is known).
 	SoftBind bool
+
+	// WireGuard (type = "wireguard")
+	WGPrivateKey   string
+	WGPublicKey    string
+	WGPreSharedKey string
+	WGAddress      string // comma-separated local tunnel addresses / prefixes
+	WGMTU          int
+	WGKeepalive    int
+	WGDNS          string
+	WGReserved     string // "1,2,3" or base64
+	Tag            string
 }
 
 // OutboundTarget represents the resolved routing decision for a connection, including
@@ -365,7 +377,7 @@ func (e *Engine) reloadNow(initial bool) {
 			} else {
 				cr = newCompiledRule("panel-direct", ActionDirect)
 			}
-		case "proxy", "socks5", "http", "ss", "trojan", "vless":
+		case "proxy", "route", "socks5", "http", "ss", "trojan", "vless", "wireguard":
 			node, ok := ParseOutboundURL(strings.TrimSpace(pr.ActionValue))
 			if !ok {
 				continue
@@ -789,6 +801,9 @@ func ParseOutboundURL(raw string) (OutboundNode, bool) {
 	if strings.EqualFold(raw, "direct") {
 		return OutboundNode{Type: "direct"}, true
 	}
+	if strings.HasPrefix(raw, "{") {
+		return ParseOutboundJSON([]byte(raw))
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" {
 		return OutboundNode{}, false
@@ -1069,8 +1084,33 @@ func applyOutboundKV(out *OutboundNode, k, v string) {
 			t = "block"
 		}
 		out.Type = t
-	case "server", "address", "host":
+	case "address", "local_address":
+		// heki: address = tunnel CIDR for wireguard; otherwise the server host.
+		if strings.Contains(v, "/") || strings.Contains(v, ",") || strings.EqualFold(k, "local_address") {
+			out.WGAddress = strings.NewReplacer(`"`, "", "'", "", "[", "", "]", "", " ", "").Replace(v)
+		} else {
+			out.Server = v
+		}
+	case "server", "host", "endpoint":
 		out.Server = v
+	case "server_port":
+		out.Port, _ = strconv.Atoi(v)
+	case "private_key", "secret_key", "secretkey":
+		out.WGPrivateKey = v
+	case "public_key", "peer_public_key", "publickey":
+		out.WGPublicKey = v
+	case "pre_shared_key", "preshared_key", "psk":
+		out.WGPreSharedKey = v
+	case "mtu":
+		out.WGMTU, _ = strconv.Atoi(v)
+	case "keepalive", "persistent_keepalive", "persistent_keepalive_interval":
+		out.WGKeepalive, _ = strconv.Atoi(v)
+	case "dns":
+		out.WGDNS = v
+	case "reserved":
+		out.WGReserved = strings.NewReplacer(`"`, "", "'", "", " ", "").Replace(v)
+	case "tag", "name":
+		out.Tag = v
 	case "port":
 		out.Port, _ = strconv.Atoi(v)
 	case "username", "user":
@@ -1319,4 +1359,93 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// ParseOutboundJSON parses one outbound object from the panel (custom_outbounds
+// or an action_value object) in heki, sing-box or Xray form. WireGuard is the
+// main user: heki {server, port, private_key, public_key, address},
+// sing-box {server_port, local_address[], peer_public_key, reserved[]},
+// Xray {protocol:"wireguard", settings:{secretKey, address[], peers[{publicKey, endpoint}]}}.
+func ParseOutboundJSON(raw []byte) (OutboundNode, bool) {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return OutboundNode{}, false
+	}
+	out := OutboundNode{Network: "tcp"}
+	apply := func(obj map[string]any) {
+		for k, v := range obj {
+			switch k {
+			case "settings", "peers", "streamSettings":
+				continue
+			}
+			out.applyJSONValue(k, v)
+		}
+	}
+	apply(m)
+	if st, ok := m["settings"].(map[string]any); ok {
+		apply(st)
+		if peers, ok := st["peers"].([]any); ok && len(peers) > 0 {
+			if p, ok := peers[0].(map[string]any); ok {
+				apply(p)
+			}
+		}
+	}
+	if peers, ok := m["peers"].([]any); ok && len(peers) > 0 {
+		if p, ok := peers[0].(map[string]any); ok {
+			apply(p)
+		}
+	}
+	// Xray endpoint "host:port"
+	if out.Port == 0 && out.Server != "" {
+		if h, p, err := net.SplitHostPort(out.Server); err == nil {
+			out.Server = strings.Trim(h, "[]")
+			out.Port, _ = strconv.Atoi(p)
+		}
+	}
+	if out.Type == "" {
+		return OutboundNode{}, false
+	}
+	return out, true
+}
+
+func (out *OutboundNode) applyJSONValue(k string, v any) {
+	var s string
+	switch x := v.(type) {
+	case string:
+		s = x
+	case float64:
+		s = strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		s = strconv.FormatBool(x)
+	case []any:
+		parts := make([]string, 0, len(x))
+		for _, e := range x {
+			switch y := e.(type) {
+			case string:
+				parts = append(parts, y)
+			case float64:
+				parts = append(parts, strconv.Itoa(int(y)))
+			}
+		}
+		s = strings.Join(parts, ",")
+	default:
+		return
+	}
+	key := strings.ToLower(k)
+	switch key {
+	case "secretkey":
+		key = "private_key"
+	case "publickey":
+		key = "public_key"
+	case "presharedkey":
+		key = "pre_shared_key"
+	case "keepalive", "persistentkeepalive":
+		key = "keepalive"
+	case "address":
+		// Xray puts tunnel addresses in settings.address; heki in address.
+		if strings.Contains(s, "/") || strings.Contains(s, ",") {
+			key = "local_address"
+		}
+	}
+	applyOutboundKV(out, key, s)
 }
