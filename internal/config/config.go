@@ -119,7 +119,13 @@ type Config struct {
 	TUICAuthTimeoutSec    int      // seconds a connection has to authenticate (default 3)
 	TUICHeartbeatSec      int      // server heartbeat interval (default 10)
 	TUICALPN              []string // TLS ALPN (default h3)
+	GRPCServiceName       string   // local gRPC serviceName override
 	TUICUsePasswd         bool     // authenticate with the panel password instead of the UUID
+	TUICZeroRTTSet        bool
+	TUICDisableUDP        bool
+	TUICMaxIdleSec        int    // QUIC idle timeout (default 15)
+	TUICStreamWindow      uint64 // per-stream receive window in bytes (0 = quic-go default)
+	TUICConnWindow        uint64 // per-connection receive window in bytes
 	DefaultDNS            []string
 	DNSStrategy           string // ipv4_first, ipv6_first, ipv4_only, ipv6_only
 	DNSCacheTime          int    // minutes (soga `dns_cache_time=10`)
@@ -585,15 +591,22 @@ func (c *Config) ApplyKV(key, val string) {
 	case "tuic_congestion_control", "congestion_control":
 		c.TUICCongestionControl = strings.ToLower(strings.TrimSpace(val))
 	case "tuic_zero_rtt_handshake", "zero_rtt_handshake":
-		c.TUICZeroRTT = parseBool(val, false)
+		c.TUICZeroRTT = parseBool(val, true)
+		c.TUICZeroRTTSet = true
+	case "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name":
+		c.GRPCServiceName = strings.TrimSpace(val)
+	case "tuic_disable_udp":
+		c.TUICDisableUDP = parseBool(val, false)
+	case "tuic_max_idle_time":
+		c.TUICMaxIdleSec = parseSecs(val)
+	case "tuic_initial_stream_window", "tuic_max_stream_window":
+		c.TUICStreamWindow = parseMB(val)
+	case "tuic_initial_conn_window", "tuic_max_conn_window":
+		c.TUICConnWindow = parseMB(val)
 	case "tuic_auth_timeout":
-		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(val), "s")); err == nil && n > 0 {
-			c.TUICAuthTimeoutSec = n
-		}
+		c.TUICAuthTimeoutSec = parseSecs(val)
 	case "tuic_heartbeat":
-		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(val), "s")); err == nil && n > 0 {
-			c.TUICHeartbeatSec = n
-		}
+		c.TUICHeartbeatSec = parseSecs(val)
 	case "tuic_alpn":
 		c.TUICALPN = nil
 		for _, a := range strings.Split(val, ",") {
@@ -723,7 +736,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "fallback_addr", "fallback_rules",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
 	"listen", "auto_out_ip", "mptcp", "ws_heartbeat", "ss_decrypt_concurrency",
 	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
 	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",
@@ -1117,4 +1130,35 @@ func ParseFallbackRules(raw string) []FallbackRule {
 		}
 	}
 	return out
+}
+
+// parseSecs parses "15", "15s", "2m" or "1m30s" into whole seconds (0 on error).
+func parseSecs(v string) int {
+	v = strings.TrimSpace(v)
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return n
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return int(d / time.Second)
+	}
+	return 0
+}
+
+// parseMB parses a window size: a bare number is MB, or "512KB" / "8MB" / bytes with "B".
+func parseMB(v string) uint64 {
+	v = strings.ToUpper(strings.TrimSpace(v))
+	mult := uint64(1 << 20)
+	switch {
+	case strings.HasSuffix(v, "MB"):
+		v = strings.TrimSuffix(v, "MB")
+	case strings.HasSuffix(v, "KB"):
+		v, mult = strings.TrimSuffix(v, "KB"), 1<<10
+	case strings.HasSuffix(v, "B"):
+		v, mult = strings.TrimSuffix(v, "B"), 1
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || f <= 0 {
+		return 0
+	}
+	return uint64(f * float64(mult))
 }

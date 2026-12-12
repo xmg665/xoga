@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-quic/tuic"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -73,7 +74,28 @@ func (s *Server) startTUIC(addr string) error {
 		cc = s.spec.TUICCongestionControl
 	}
 	if cc == "" {
-		cc = "bbr"
+		cc = "cubic" // heki / sing-box default
+	}
+	zeroRTT := true // heki default
+	if s.cfg.TUICZeroRTTSet {
+		zeroRTT = s.cfg.TUICZeroRTT
+	} else if s.spec.TUICZeroRTTSet {
+		zeroRTT = s.spec.TUICZeroRTT
+	}
+	idle := time.Duration(s.cfg.TUICMaxIdleSec) * time.Second
+	if idle <= 0 {
+		idle = 15 * time.Second
+	}
+	qopts := qtls.QUICOptions{
+		IdleTimeout:             idle,
+		StreamReceiveWindow:     s.cfg.TUICStreamWindow,
+		ConnectionReceiveWindow: s.cfg.TUICConnWindow,
+	}
+	if qopts.StreamReceiveWindow == 0 {
+		qopts.StreamReceiveWindow = 6 << 20
+	}
+	if qopts.ConnectionReceiveWindow == 0 {
+		qopts.ConnectionReceiveWindow = 15 << 20
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	svc, err := tuic.NewService[*stats.UserEntry](tuic.ServiceOptions{
@@ -82,7 +104,8 @@ func (s *Server) startTUIC(addr string) error {
 		TLSConfig:         &tuicTLS{cfg: tlsCfg},
 		CongestionControl: cc,
 		AuthTimeout:       time.Duration(s.cfg.TUICAuthTimeoutSec) * time.Second,
-		ZeroRTTHandshake:  s.cfg.TUICZeroRTT || s.spec.TUICZeroRTT,
+		QUICOptions:       qopts,
+		ZeroRTTHandshake:  zeroRTT,
 		Heartbeat:         time.Duration(s.cfg.TUICHeartbeatSec) * time.Second,
 		UDPTimeout:        s.udpIdleDur(10*time.Second, 60*time.Second),
 		Handler:           &tuicHandler{s: s},
@@ -111,7 +134,7 @@ func (s *Server) startTUIC(addr string) error {
 	s.udpConn = pc
 	s.tlsProv = tp
 	logger.Infof("Inbound started: protocol=tuic addr=%s/udp congestion=%s zero_rtt=%v sni=%s",
-		addr, cc, s.cfg.TUICZeroRTT || s.spec.TUICZeroRTT, s.spec.ServerName)
+		addr, cc, zeroRTT, s.spec.ServerName)
 	return nil
 }
 
@@ -190,7 +213,7 @@ func (h *tuicHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 		}
 	}()
 	user, ok := auth.UserFromContext[*stats.UserEntry](ctx)
-	if !ok || user == nil || user.IsDisabled() {
+	if !ok || user == nil || user.IsDisabled() || h.s.cfg.TUICDisableUDP {
 		return
 	}
 	s := h.s

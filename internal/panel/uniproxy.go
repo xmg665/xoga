@@ -295,7 +295,10 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	}
 	if proto == "tuic" {
 		spec.TUICCongestionControl = strings.ToLower(strings.TrimSpace(raw.Congestion))
-		spec.TUICZeroRTT = parseAnyInt(raw.ZeroRTT) == 1 || raw.ZeroRTT == true
+		if raw.ZeroRTT != nil {
+			spec.TUICZeroRTTSet = true
+			spec.TUICZeroRTT = parseAnyInt(raw.ZeroRTT) == 1 || raw.ZeroRTT == true
+		}
 	}
 	if proto == "hysteria2" || proto == "anytls" || proto == "tuic" {
 		if spec.TLSMode == 0 {

@@ -2,6 +2,7 @@ package transport
 
 import (
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/pem"
 	"net"
 	"testing"
@@ -54,6 +55,14 @@ func TestECHServerAcceptsEncryptedClientHello(t *testing.T) {
 	// The "\n"-escaped one-line form (as written in xoga.conf) loads too.
 	if _, err := LoadECHKeys(string(escapeNL(keyPem))); err != nil {
 		t.Fatal(err)
+	}
+	// heki style: base64 of the raw keyset.
+	blk, _ := pem.Decode([]byte(keyPem))
+	if ks, err := LoadECHKeys(base64.StdEncoding.EncodeToString(blk.Bytes)); err != nil || len(ks) != 1 {
+		t.Fatalf("base64 keyset: %v", err)
+	}
+	if _, err := LoadECHKeys("not-a-key"); err == nil {
+		t.Fatal("garbage must fail")
 	}
 }
 

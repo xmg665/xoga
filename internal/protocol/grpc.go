@@ -22,6 +22,9 @@ const grpcMaxMessage = 4 << 20
 
 func (s *Server) grpcPaths() (tun, multi string) {
 	name := strings.TrimSpace(s.spec.GRPCServiceName)
+	if s.cfg.GRPCServiceName != "" { // local override (heki *_grpc_service_name)
+		name = s.cfg.GRPCServiceName
+	}
 	if strings.HasPrefix(name, "/") { // Xray custom full path form: "/a/b|c"
 		return name, name
 	}

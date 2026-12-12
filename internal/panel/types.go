@@ -53,6 +53,7 @@ type NodeSpec struct {
 
 	TUICCongestionControl string
 	TUICZeroRTT           bool
+	TUICZeroRTTSet        bool
 
 	// AnyTLS parameters (`anytls`)
 	AnyTLSPaddingScheme string

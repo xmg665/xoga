@@ -4,6 +4,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"os"
@@ -25,18 +26,37 @@ func LoadECHKeys(v string) ([]tls.EncryptedClientHelloKey, error) {
 	var data []byte
 	if strings.Contains(v, "-----BEGIN") {
 		data = []byte(strings.ReplaceAll(v, `\n`, "\n"))
-	} else {
-		b, err := os.ReadFile(v)
-		if err != nil {
-			return nil, err
-		}
+	} else if b, err := os.ReadFile(v); err == nil {
 		data = b
+	} else if raw, derr := decodeBase64Loose(v); derr == nil {
+		// heki style: base64 of the raw keyset (same bytes as the PEM body).
+		return parseECHKeySet(raw)
+	} else {
+		return nil, err
 	}
 	block, _ := pem.Decode(data)
 	if block == nil || block.Type != "ECH KEYS" {
-		return nil, errors.New("invalid ECH keys: expected an \"ECH KEYS\" PEM block")
+		if raw, derr := decodeBase64Loose(string(data)); derr == nil {
+			return parseECHKeySet(raw)
+		}
+		return nil, errors.New("invalid ECH keys: expected an \"ECH KEYS\" PEM block or base64 keyset")
 	}
-	s := cryptobyte.String(block.Bytes)
+	return parseECHKeySet(block.Bytes)
+}
+
+func decodeBase64Loose(v string) ([]byte, error) {
+	v = strings.Join(strings.Fields(v), "")
+	if b, err := base64.StdEncoding.DecodeString(v); err == nil {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(v, "=")); err == nil {
+		return b, nil
+	}
+	return base64.RawURLEncoding.DecodeString(strings.TrimRight(v, "="))
+}
+
+func parseECHKeySet(blob []byte) ([]tls.EncryptedClientHelloKey, error) {
+	s := cryptobyte.String(blob)
 	var keys []tls.EncryptedClientHelloKey
 	for !s.Empty() {
 		var priv, cfg cryptobyte.String
