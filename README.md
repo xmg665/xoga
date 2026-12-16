@@ -206,6 +206,22 @@ udp_idle_sec=60              # 空闲 UDP 会话回收秒数
 pprof_addr=                  # 诊断端口，默认 127.0.0.1:6060（占用时顺延），off 关闭
 ```
 
+### 内鬼扫描识别
+
+有些账号会在几小时内按固定节拍把机场所有节点挨个测一遍，每个节点只访问谷歌和 YouTube。开启 `scan_detect_enable=true` 后，xoga 会自动识别这类账号：
+
+- 在 `scan_detect_window`（默认 6 小时）内，至少 `scan_detect_min_nodes`（默认 10）个节点上该账号**同时**访问了谷歌和 YouTube，且**没有访问别的网站**；
+- 访问其它网站的节点不超过这些节点数的 10%；
+- 节点之间的访问间隔足够均匀（`scan_detect_max_cv`，默认 0.6；同时并发扫所有节点也算）。
+
+命中后所有节点立刻断开并拒绝该账号 `scan_detect_ban_time`（默认 24 小时），日志里会打出 `[scan-detect] banned user=ID` 和证据。面板上的账号不会被改动。
+
+- 多台服务器共享识别结果需要配置 `redis_addr`（和全局 IP 限制共用同一个 Redis）；不配 Redis 时只在同一进程的多个 `node_id` 之间识别。
+- Clash 的 url-test 健康检查（每个节点定时请求 gstatic.com）只命中谷歌组，不会被误判。
+- 只按嗅探到的域名判断，纯 IP 连接不计入。
+- 建议先用 `scan_detect_log_only=true` 观察几天日志，再正式封禁。自己的监控账号放进 `scan_detect_exclude_users`。
+- 手动解封：`redis-cli ZREM xoga:scanban <用户ID>`（不用 Redis 时重启 xoga 即可）。
+
 ### 内存排查
 
 节点默认在 `127.0.0.1:6060` 开 pprof 诊断端口（只监听本机，多开实例被占用时顺延到 6061-6070，启动日志会打印 `pprof enabled on ...`）。
