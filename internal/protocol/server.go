@@ -24,6 +24,8 @@ import (
 
 	mieruproto "github.com/enfein/mieru/v3/pkg/protocol"
 
+	"github.com/xmg665/xoga/internal/scandetect"
+
 	"github.com/apernet/quic-go"
 	shadowtls "github.com/sagernet/sing-shadowtls"
 
@@ -324,6 +326,7 @@ type Server struct {
 	shadowTLS     *shadowtls.Service
 	mieru         *mieruproto.Mux
 	ssr           *ssrState
+	scan          *scandetect.Detector
 	xhttp         xhttpState
 	mieruUsersSum atomic.Uint64
 	hy2Listener   *quic.Listener
@@ -460,6 +463,24 @@ func (s *Server) UpdateUsers(idx *UserIndex) {
 	s.syncTUICUsers(idx)
 	s.syncMieruUsers(idx)
 	s.syncSSRUsers(idx)
+}
+
+// SetScanDetector enables node-scanner detection for this inbound.
+func (s *Server) SetScanDetector(d *scandetect.Detector) { s.scan = d }
+
+// KickUser closes every live connection of user uid on this inbound.
+func (s *Server) KickUser(uid int) int {
+	idx := s.userIdx.Load()
+	if idx == nil {
+		return 0
+	}
+	n := 0
+	for _, u := range idx.Users {
+		if u != nil && u.ID == uid {
+			n += u.KickAll()
+		}
+	}
+	return n
 }
 
 func (s *Server) UpdateACL(eng *acl.Engine) {
@@ -944,6 +965,20 @@ func (s *Server) connectStreamNoAcquire(
 
 	sn := sniff.Inspect(peeked)
 	effectiveHost := s.resolveEffectiveHost(aclEng, destHost, sn.Domain)
+	if s.scan != nil {
+		if s.scan.Banned(user.ID) {
+			logger.Debugf("blocked user=%d rule=scan-detect", user.ID)
+			if onDial != nil {
+				onDial(errors.New("blocked by scan detection"))
+			}
+			return
+		}
+		site := sn.Domain
+		if site == "" {
+			site = effectiveHost
+		}
+		s.scan.Observe(user.ID, s.cfg.NodeID, site)
+	}
 	route := aclEng.DecideForNode(s.cfg.NodeID, effectiveHost, destPort, sn.Domain, sn.Protocol)
 	if route.Action == acl.ActionBlock {
 		logger.Debugf("blocked user=%d dest=%s:%d effective=%s sni=%s proto=%s rule=%s", user.ID, destHost, destPort, effectiveHost, sn.Domain, sn.Protocol, route.RuleName)

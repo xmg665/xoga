@@ -295,6 +295,23 @@ func (u *UserEntry) DisableAndKick() int {
 	return len(conns)
 }
 
+// KickAll closes the user's live connections without disabling the account.
+func (u *UserEntry) KickAll() int {
+	if u == nil {
+		return 0
+	}
+	u.connsMu.Lock()
+	conns := u.activeConns
+	u.activeConns = nil
+	u.connsMu.Unlock()
+	for _, c := range conns {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+	return len(conns)
+}
+
 func (u *UserEntry) disableOnQuotaExhausted(observedGen uint64) {
 	if u == nil {
 		return
@@ -757,6 +774,14 @@ func NewTracker(cfg *config.Config) *Tracker {
 		t.redisLim = newRedisIPLimiter(cfg)
 	}
 	return t
+}
+
+// KickUser closes every live connection of user uid tracked here.
+func (t *Tracker) KickUser(uid int) int {
+	t.mu.RLock()
+	u := t.users[uid]
+	t.mu.RUnlock()
+	return u.KickAll()
 }
 
 func (t *Tracker) RedisLimiter() *redisIPLimiter {

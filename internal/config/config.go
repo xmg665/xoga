@@ -126,6 +126,16 @@ type Config struct {
 	MieruUserHintMandatory bool
 	MieruTCPIdleSec        int
 
+	// Node-scanner ("insider") detection
+	ScanDetectEnable   bool
+	ScanDetectMinNodes int
+	ScanDetectWindow   int // seconds
+	ScanDetectMaxCV    float64
+	ScanDetectBanTime  int // seconds
+	ScanDetectLogOnly  bool
+	ScanDetectDomains  string // "google.com,gstatic.com|youtube.com,ytimg.com"
+	ScanDetectExclude  []int
+
 	SSRMethod   string // SSR stream cipher (aes-256-cfb, chacha20-ietf, rc4-md5, none ...)
 	SSRPassword string // SSR single-port (mu) password
 	SSRProtocol string // auth_aes128_md5 | auth_aes128_sha1 | auth_chain_a | auth_chain_b
@@ -197,6 +207,7 @@ func Default() *Config {
 		CertKeyLength:       "ec-256",
 		ForwardedIPHeader:   "auto",
 		RedisIPLimitExpiry:  60,
+		ScanDetectMaxCV:     0.6,
 		DyLimitTriggerTime:  60,
 		DyLimitTriggerSpeed: 100,
 		DyLimitSpeed:        30,
@@ -619,6 +630,22 @@ func (c *Config) ApplyKV(key, val string) {
 		c.SSShadowTLSPassword = strings.TrimSpace(val)
 	case "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake":
 		c.SSShadowTLSServer = strings.TrimSpace(val)
+	case "scan_detect_enable":
+		c.ScanDetectEnable = parseBool(val, false)
+	case "scan_detect_min_nodes":
+		c.ScanDetectMinNodes, _ = strconv.Atoi(strings.TrimSpace(val))
+	case "scan_detect_window":
+		c.ScanDetectWindow = parseSecs(val)
+	case "scan_detect_max_cv":
+		c.ScanDetectMaxCV, _ = strconv.ParseFloat(strings.TrimSpace(val), 64)
+	case "scan_detect_ban_time":
+		c.ScanDetectBanTime = parseSecs(val)
+	case "scan_detect_log_only":
+		c.ScanDetectLogOnly = parseBool(val, false)
+	case "scan_detect_domains":
+		c.ScanDetectDomains = strings.TrimSpace(val)
+	case "scan_detect_exclude_users":
+		c.ScanDetectExclude = parseNodeIDList(val)
 	case "ssr_method", "ssr_cipher":
 		c.SSRMethod = strings.ToLower(strings.TrimSpace(val))
 	case "ssr_password", "ssr_mu_password":
@@ -785,7 +812,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "naive_enable_tls", "ssr_method", "ssr_cipher", "ssr_password", "ssr_mu_password", "ssr_protocol", "ssr_obfs", "ssr_protocol_param", "ssr_obfs_param", "mieru_transport", "mieru_traffic_pattern", "mieru_user_hint_is_mandatory", "mieru_tcp_idle_timeout", "mieru_multiplexing", "mieru_handshake_timeout", "mieru_empty_timeout", "ss_obfs", "ss_plugin", "ss_shadow_tls_version", "shadow_tls_version", "ss_shadow_tls_password", "shadow_tls_password", "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "tuic_congestion_control", "congestion_control", "tuic_zero_rtt_handshake", "zero_rtt_handshake", "tuic_auth_timeout", "tuic_heartbeat", "tuic_alpn", "tuic_use_password", "tuic_disable_udp", "naive_enable_tls", "scan_detect_enable", "scan_detect_min_nodes", "scan_detect_window", "scan_detect_max_cv", "scan_detect_ban_time", "scan_detect_log_only", "scan_detect_domains", "scan_detect_exclude_users", "ssr_method", "ssr_cipher", "ssr_password", "ssr_mu_password", "ssr_protocol", "ssr_obfs", "ssr_protocol_param", "ssr_obfs_param", "mieru_transport", "mieru_traffic_pattern", "mieru_user_hint_is_mandatory", "mieru_tcp_idle_timeout", "mieru_multiplexing", "mieru_handshake_timeout", "mieru_empty_timeout", "ss_obfs", "ss_plugin", "ss_shadow_tls_version", "shadow_tls_version", "ss_shadow_tls_password", "shadow_tls_password", "ss_shadow_tls_server", "shadow_tls_server", "shadow_tls_handshake", "grpc_service_name", "vmess_grpc_service_name", "vless_grpc_service_name", "trojan_grpc_service_name", "anytls_grpc_service_name", "tuic_max_idle_time", "tuic_initial_stream_window", "tuic_max_stream_window", "tuic_initial_conn_window", "tuic_max_conn_window", "fallback_addr", "fallback_rules",
 	"listen", "auto_out_ip", "mptcp", "ws_heartbeat", "ss_decrypt_concurrency",
 	"invalid_access_enable", "invalid_access_count", "invalid_access_duration", "invalid_access_forbidden_time",
 	"user_ip_limit_cidr_prefix_v4", "user_ip_limit_cidr_prefix_v6", "block_list_url", "white_list_url", "routes_url",

@@ -21,6 +21,7 @@ import (
 	"github.com/xmg665/xoga/internal/logger"
 	"github.com/xmg665/xoga/internal/panel"
 	"github.com/xmg665/xoga/internal/protocol"
+	"github.com/xmg665/xoga/internal/scandetect"
 	"github.com/xmg665/xoga/internal/stats"
 	"github.com/xmg665/xoga/internal/version"
 )
@@ -135,6 +136,7 @@ type nodeWorker struct {
 	dnsRes  *dns.Resolver
 	baseACL *acl.Engine
 	aclPool *sharedACLPool
+	scan    *scandetect.Detector
 
 	curSpec       *panel.NodeSpec
 	curServer     *protocol.Server
@@ -190,6 +192,7 @@ type Agent struct {
 	baseACL     *acl.Engine
 	aclPool     *sharedACLPool
 	workers     []*nodeWorker
+	scan        *scandetect.Detector
 }
 
 func NewAgent(cfg *config.Config) (*Agent, error) {
@@ -213,6 +216,7 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 	baseACL.SetPortAndPrivatePolicy(cfg.ForbiddenPorts, cfg.BanPrivateIP)
 	aclPool := newSharedACLPool()
 
+	scan := newScanDetector(cfg)
 	workers := make([]*nodeWorker, 0, len(nodeIDs))
 	for _, nid := range nodeIDs {
 		nodeCfg := cfg.CloneForNode(nid)
@@ -221,6 +225,7 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 			return nil, err
 		}
 		w := &nodeWorker{
+			scan:    scan,
 			nodeID:  nid,
 			cfg:     nodeCfg,
 			client:  cli,
@@ -233,7 +238,13 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 		workers = append(workers, w)
 	}
 
+	scan.SetKick(func(uid int) {
+		for _, w := range workers {
+			w.tracker.KickUser(uid)
+		}
+	})
 	return &Agent{
+		scan:        scan,
 		remoteRules: remoteRules,
 		cfg:         cfg,
 		dnsRes:      dnsRes,
@@ -269,6 +280,8 @@ func (a *Agent) applyRuntimeTuning() {
 
 func (a *Agent) Run(ctx context.Context) error {
 	a.applyRuntimeTuning()
+	a.scan.Start()
+	defer a.scan.Close()
 	every := time.Duration(a.cfg.RulesUpdateInterval) * time.Second
 	if every <= 0 {
 		every = time.Duration(max(a.cfg.CheckInterval, 10)) * time.Second
@@ -538,6 +551,7 @@ func (w *nodeWorker) syncFromPanel(ctx context.Context, first bool) error {
 			w.client.ClearNodeConfigETag()
 			return err
 		}
+		srv.SetScanDetector(w.scan)
 		w.curSpec = effectiveSpec
 		if w.pendingServer != nil {
 			w.pendingServer.Close()
